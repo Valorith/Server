@@ -925,14 +925,16 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 			for (const auto &[id, client] : entity_list.GetClientList()) {
 				if (client && client->Connected() && !client->GetHideMe()) {
 					const auto &p = client->GetPosition();
-					emit(id, Spire::Kind::Player, p.x, p.y, p.z, p.w, client->GetName(), 0, 0);
+					emit(id, Spire::Kind::Player, p.x, p.y, p.z, p.w, client->GetName(), 0, 0,
+						{client->GetModel(), client->GetGender(), 0, client->GetSize(), client->GetZOffset()});
 				}
 			}
 			for (const auto &[id, npc] : entity_list.GetNPCList()) {
-				if (npc && !npc->GetDepop()) {
+				if (npc && !npc->GetDepop() && !npc->IsZoneController()) {
 					const auto &p = npc->GetPosition();
 					emit(id, npc->GetOwnerID() ? Spire::Kind::Pet : Spire::Kind::NPC, p.x, p.y, p.z, p.w,
-						npc->GetName(), npc->GetNPCTypeID(), npc->GetSpawnPointID());
+						npc->GetName(), npc->GetNPCTypeID(), npc->GetSpawnPointID(),
+						{npc->GetModel(), npc->GetGender(), npc->GetTexture(), npc->GetSize(), npc->GetZOffset()});
 				}
 			}
 		});
