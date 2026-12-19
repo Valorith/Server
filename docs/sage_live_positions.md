@@ -27,11 +27,12 @@ An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string enco
 | --- | --- |
 | Regular player | `move` 1, `heal` 2, `kill` 4, `kick` 16, `ban` 32, `summon` 64 |
 | NPC | `move` 1, `heal` 2, `kill` 4, `depop` 8 |
-| Pet | `move` 1, `heal` 2 |
+| Pet, including a swarm pet | `move` 1, `heal` 2 |
 | NPC corpse | `move` 1, `remove` 256 |
 | Saved player corpse | `move` 1, `summon` 64 with an available owner, `restore` 128 when eligible |
 
 - `move` takes a finite `position` object with EQ `x`, `y` and `z` in the same instance. Moving an NPC leaves its spawn record unchanged. A saved corpse’s new location persists.
+- Both player moves and summons target the selected instance explicitly, including the base zone when public instances or dynamic shards exist. Changing a pet’s owner invalidates any pending action on it.
 - Sage offers player `summon` only in Play. At confirmation it sends `play_feet` with the local Play model’s feet in EQ axes. The zone adds the target’s current `GetZOffset()` and uses `GMSummon` in this instance. It rejects a Teleport `position`, missing axes and out-of-range coordinates. Play runs in the browser. The zone checks permissions and coordinates but has no independent copy of that local model.
 - For a player corpse, `summon` (Return to owner) takes no coordinates and uses the owner’s current position in the instance. **Go to player** only moves the editor camera.
 - `kill` follows normal death and quest rules. A kill need not leave a corpse. `depop` starts the normal respawn timer.

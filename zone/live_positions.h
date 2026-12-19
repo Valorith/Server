@@ -40,6 +40,25 @@ constexpr uint32_t SavedCorpseActions(bool owner_available, bool can_restore)
 	return can_restore ? Move | Summon | Restore : Move | Summon;
 }
 
+struct NpcAccess {
+	Kind kind;
+	uint32_t owner, actions;
+};
+
+constexpr NpcAccess DescribeNpc(uint32_t owner, uint32_t swarm_owner, bool manage)
+{
+	const auto id = owner ? owner : swarm_owner;
+	const auto allowed = id ? Move | Heal : Move | Heal | Kill | Depop;
+	return {id ? Kind::Pet : Kind::NPC, id, manage ? allowed : 0u};
+}
+
+// As in #zoneshard, -1 explicitly selects the base zone. Zero means
+// automatic routing and could transfer a player to another instance.
+constexpr uint32_t SummonInstance(uint32_t instance_id)
+{
+	return instance_id ? instance_id : UINT32_MAX;
+}
+
 inline uint32_t ParseAction(std::string_view name)
 {
 	if (name == "move") return Move;

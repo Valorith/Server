@@ -938,6 +938,7 @@ struct LiveTarget {
 	const char *name = nullptr;
 	uint32_t npc_type = 0, spawn = 0, actions = 0;
 	Client *recovery_owner = nullptr;
+	uint32_t pet_owner = 0;
 
 	Spire::Identity Key() const
 	{
@@ -949,7 +950,7 @@ struct LiveTarget {
 			key.subject = mob->CastToCorpse()->GetCorpseDBID();
 			key.owner = mob->CastToCorpse()->GetCharID();
 		} else if (kind == Spire::Kind::Pet) {
-			key.owner = mob->GetOwnerID();
+			key.owner = pet_owner;
 		}
 		return key;
 	}
@@ -977,15 +978,8 @@ static LiveTarget DescribeLive(NPC *n, bool manage)
 	if (!n || n->GetDepop() || n->IsZoneController()) {
 		return {};
 	}
-	const auto pet = n->GetOwnerID() != 0;
-	LiveTarget target{n, pet ? Spire::Kind::Pet : Spire::Kind::NPC, n->GetName(), n->GetNPCTypeID(), n->GetSpawnPointID()};
-	if (manage) {
-		target.actions = Spire::Move | Spire::Heal;
-		if (!pet) {
-			target.actions |= Spire::Kill | Spire::Depop;
-		}
-	}
-	return target;
+	const auto access = Spire::DescribeNpc(n->GetOwnerID(), n->GetSwarmOwner(), manage);
+	return {n, access.kind, n->GetName(), n->GetNPCTypeID(), n->GetSpawnPointID(), access.actions, nullptr, access.owner};
 }
 
 using LiveOwners = std::unordered_map<uint32_t, Client *>;
@@ -1411,7 +1405,8 @@ static const char *MoveLiveTarget(const LiveTarget &target, const Json::Value &p
 	auto *mob = target.mob;
 	const glm::vec4 p(destination->x, destination->y, destination->z, mob->GetHeading());
 	if (target.kind == Spire::Kind::Player) {
-		mob->CastToClient()->MovePC(zone->GetZoneID(), zone->GetInstanceID(), p.x, p.y, p.z, p.w, 2, GMSummon);
+		const auto instance = Spire::SummonInstance(zone->GetInstanceID());
+		mob->CastToClient()->MovePC(zone->GetZoneID(), instance, p.x, p.y, p.z, p.w, 2, GMSummon);
 	} else if (target.kind == Spire::Kind::PlayerCorpse) {
 		if (!mob->CastToCorpse()->MoveForSupport(zone->GetZoneID(), zone->GetInstanceID(), p, false)) {
 			return "failed";

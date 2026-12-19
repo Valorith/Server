@@ -16,6 +16,7 @@ public:
 		TEST_ADD(LivePositionsTest::TracksCorpseAndPermissions);
 		TEST_ADD(LivePositionsTest::DistinguishesRecoveryFromModeration);
 		TEST_ADD(LivePositionsTest::PlacesPlayerAtPlayFeet);
+		TEST_ADD(LivePositionsTest::ClassifiesSwarmPets);
 	}
 
 private:
@@ -90,6 +91,8 @@ private:
 	}
 
 	void PlacesPlayerAtPlayFeet() {
+		TEST_ASSERT(Spire::SummonInstance(0) == UINT32_MAX);
+		TEST_ASSERT(Spire::SummonInstance(31) == 31);
 		Json::Value point;
 		point["x"] = 12.125;
 		point["y"] = -45.5;
@@ -106,6 +109,18 @@ private:
 		TEST_ASSERT(!Spire::ReadDestination(point, 3.75f));
 		point["z"] = "0";
 		TEST_ASSERT(!Spire::ReadDestination(point));
+	}
+
+	void ClassifiesSwarmPets() {
+		const auto npc = Spire::DescribeNpc(0, 0, true);
+		TEST_ASSERT(npc.kind == Spire::Kind::NPC && npc.owner == 0);
+		TEST_ASSERT(npc.actions == (Spire::Move | Spire::Heal | Spire::Kill | Spire::Depop));
+		const auto swarm = Spire::DescribeNpc(0, 42, true);
+		TEST_ASSERT(swarm.kind == Spire::Kind::Pet && swarm.owner == 42);
+		TEST_ASSERT(swarm.actions == (Spire::Move | Spire::Heal));
+		const auto pet = Spire::DescribeNpc(43, 42, true);
+		TEST_ASSERT(pet.owner == 43 && pet.kind == swarm.kind && pet.actions == swarm.actions);
+		TEST_ASSERT(Spire::DescribeNpc(0, 42, false).actions == 0);
 	}
 
 	void DistinguishesRecoveryFromModeration() {
