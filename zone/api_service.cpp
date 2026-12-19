@@ -990,6 +990,23 @@ static LiveTarget DescribeLive(NPC *n, bool manage)
 
 using LiveOwners = std::unordered_map<uint32_t, Client *>;
 
+static Client *FindLiveOwner(uint32_t character_id, const LiveOwners *owners)
+{
+	if (owners) {
+		const auto it = owners->find(character_id);
+		return it == owners->end() ? nullptr : it->second;
+	}
+	// An old zoning or disconnected client can still share a character
+	// ID with the active session. Use the same order and visibility as
+	// the sample's owner index, and only scan on an explicit command.
+	for (const auto &[id, client] : entity_list.GetClientList()) {
+		if (client && client->CharacterID() == character_id && IsVisibleLiveClient(client) && client->AccountID()) {
+			return client;
+		}
+	}
+	return nullptr;
+}
+
 static LiveTarget DescribeLive(Corpse *corpse, bool manage, const LiveOwners *owners = nullptr)
 {
 	if (!corpse || corpse->IsDepopping()) {
@@ -1007,20 +1024,10 @@ static LiveTarget DescribeLive(Corpse *corpse, bool manage, const LiveOwners *ow
 		// Returning a corpse reveals its owner's current position. A
 		// visible staff member can recover a corpse without being a
 		// moderation target. Never expose a hidden owner's position.
-		const auto id = corpse->GetCharID();
-		Client *owner = nullptr;
-		if (owners) {
-			if (const auto it = owners->find(id); it != owners->end()) {
-				owner = it->second;
-			}
-		} else {
-			owner = entity_list.GetClientByCharID(id);
-		}
-		if (IsVisibleLiveClient(owner) && owner->AccountID()) {
-			target.recovery_owner = owner;
-		}
-		target.actions = Spire::SavedCorpseActions(target.recovery_owner != nullptr,
-			target.recovery_owner && !owner->IsRezzPending() && !corpse->IsRezzed() && corpse->GetRezExp() > 0);
+		auto *owner = FindLiveOwner(corpse->GetCharID(), owners);
+		target.recovery_owner = owner;
+		target.actions = Spire::SavedCorpseActions(owner != nullptr,
+			owner && !owner->IsRezzPending() && !corpse->IsRezzed() && corpse->GetRezExp() > 0);
 	}
 	return target;
 }
@@ -1057,7 +1064,7 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 			};
 			visit(entity_list.GetClientList(), [&](Client *c) {
 				auto target = DescribeLive(c, manage);
-				if (index_owners && target.mob) {
+				if (index_owners && target.mob && c->AccountID()) {
 					owners.emplace(c->CharacterID(), c);
 				}
 				return target;
@@ -1269,26 +1276,23 @@ static bool IsSupportText(const Json::Value &value, size_t max_bytes)
 		std::none_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) < 32; });
 }
 
-static Json::Value ApiRestoreSupportCorpseExp(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+// Each caller validates access and resolves its exact client and corpse.
+// Do not search by character ID again after choosing the live session.
+static Json::Value RestoreSupportCorpseExp(Client *client, Corpse *corpse)
 {
 	Json::Value response;
 	response["status"] = "stale";
-	if (!IsLocalSupportRequest(connection) || !HasSupportIds(params, {"character_id", "account_id", "corpse_id"})) {
-		return response;
-	}
-	const auto character_id = params["character_id"].asUInt();
-	const auto corpse_id = params["corpse_id"].asUInt();
-	auto *client = GetSupportClient(params);
 	if (!client) {
 		response["status"] = "offline";
 		return response;
 	}
-	auto *corpse = entity_list.GetCorpseByDBID(corpse_id);
 	if (!corpse) {
 		response["status"] = "elsewhere";
 		return response;
 	}
-	if (!corpse->IsPlayerCorpse() || corpse->GetCharID() != character_id) {
+	const auto character_id = client->CharacterID();
+	const auto corpse_id = corpse->GetCorpseDBID();
+	if (!corpse_id || !character_id || !corpse->IsPlayerCorpse() || corpse->GetCharID() != character_id) {
 		return response;
 	}
 	// A rez offer that is still open would pay the same experience again when accepted.
@@ -1347,6 +1351,17 @@ static Json::Value ApiRestoreSupportCorpseExp(EQ::Net::WebsocketServerConnection
 	response["status"] = "restored";
 	response["exp"] = static_cast<Json::Int64>(exp);
 	return response;
+}
+
+static Json::Value ApiRestoreSupportCorpseExp(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+{
+	if (!IsLocalSupportRequest(connection) || !HasSupportIds(params, {"character_id", "account_id", "corpse_id"})) {
+		Json::Value response;
+		response["status"] = "stale";
+		return response;
+	}
+	auto *client = GetSupportClient(params);
+	return RestoreSupportCorpseExp(client, client ? entity_list.GetCorpseByDBID(params["corpse_id"].asUInt()) : nullptr);
 }
 
 static LiveTarget FindLiveTarget(Spire::Kind kind, uint16_t id)
@@ -1493,11 +1508,7 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 			if (action == Spire::Summon) {
 				return result(corpse->MoveForSupport(zone->GetZoneID(), zone->GetInstanceID(), owner->GetPosition(), false) ? "ok" : "failed");
 			}
-			Json::Value claim;
-			claim["corpse_id"] = corpse->GetCorpseDBID();
-			claim["character_id"] = owner->CharacterID();
-			claim["account_id"] = owner->AccountID();
-			return ApiRestoreSupportCorpseExp(connection, claim);
+			return RestoreSupportCorpseExp(owner, corpse);
 		}
 	}
 	return result("invalid");
