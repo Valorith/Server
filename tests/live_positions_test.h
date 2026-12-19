@@ -13,6 +13,7 @@ public:
 		TEST_ADD(LivePositionsTest::StationaryNpcLevelChange);
 		TEST_ADD(LivePositionsTest::RechecksLiveTarget);
 		TEST_ADD(LivePositionsTest::TracksCorpseAndPermissions);
+		TEST_ADD(LivePositionsTest::DistinguishesRecoveryFromModeration);
 	}
 
 private:
@@ -84,6 +85,17 @@ private:
 		TEST_ASSERT(updated.size() == 1 && updated[0][15].asUInt() != token);
 		TEST_ASSERT(!positions.CanAct(source, 1, Spire::Kind::Player, actor, token, Spire::Kick, now + 400ms));
 		TEST_ASSERT(Spire::ParseAction("run") == 0 && Spire::ParseAction("ban") == Spire::Ban);
+	}
+
+	void DistinguishesRecoveryFromModeration() {
+		TEST_ASSERT(Spire::PlayerActions(0, false) == (Spire::Move | Spire::Heal | Spire::Kill | Spire::Kick | Spire::Ban | Spire::Summon));
+		TEST_ASSERT(Spire::PlayerActions(-1, false) == Spire::Ban);
+		TEST_ASSERT(!Spire::PlayerActions(-2, false));
+		TEST_ASSERT(!Spire::PlayerActions(100, false));
+		TEST_ASSERT(!Spire::PlayerActions(0, true));
+		TEST_ASSERT(Spire::SavedCorpseActions(false, true) == Spire::Move);
+		TEST_ASSERT(Spire::SavedCorpseActions(true, false) == (Spire::Move | Spire::Summon));
+		TEST_ASSERT(Spire::SavedCorpseActions(true, true) == (Spire::Move | Spire::Summon | Spire::Restore));
 	}
 
 	void TracksCorpseAndPermissions() {

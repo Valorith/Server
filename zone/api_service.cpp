@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <unordered_map>
 
 extern Zone *zone;
 extern WorldServer worldserver;
@@ -936,6 +937,7 @@ struct LiveTarget {
 	Spire::Kind kind{};
 	const char *name = nullptr;
 	uint32_t npc_type = 0, spawn = 0, actions = 0;
+	Client *recovery_owner = nullptr;
 
 	Spire::Identity Key() const
 	{
@@ -953,14 +955,19 @@ struct LiveTarget {
 	}
 };
 
+static bool IsVisibleLiveClient(Client *c)
+{
+	return c && c->Connected() && !c->GetHideMe() && !c->IsDead() && !c->IsZoning();
+}
+
 static LiveTarget DescribeLive(Client *c, bool manage)
 {
-	if (!c || !c->Connected() || c->GetHideMe() || c->IsDead() || c->IsZoning()) {
+	if (!IsVisibleLiveClient(c)) {
 		return {};
 	}
 	LiveTarget target{c, Spire::Kind::Player, c->GetName()};
-	if (manage && c->CharacterID() && c->AccountID() && !c->Admin() && !c->GetGM()) {
-		target.actions = Spire::Move | Spire::Heal | Spire::Kill | Spire::Kick | Spire::Ban | Spire::Summon;
+	if (manage && c->CharacterID() && c->AccountID()) {
+		target.actions = Spire::PlayerActions(c->Admin(), c->GetGM());
 	}
 	return target;
 }
@@ -981,7 +988,9 @@ static LiveTarget DescribeLive(NPC *n, bool manage)
 	return target;
 }
 
-static LiveTarget DescribeLive(Corpse *corpse, bool manage)
+using LiveOwners = std::unordered_map<uint32_t, Client *>;
+
+static LiveTarget DescribeLive(Corpse *corpse, bool manage, const LiveOwners *owners = nullptr)
 {
 	if (!corpse || corpse->IsDepopping()) {
 		return {};
@@ -995,12 +1004,23 @@ static LiveTarget DescribeLive(Corpse *corpse, bool manage)
 	if (!player) {
 		target.actions = Spire::Move | Spire::Remove;
 	} else if (corpse->GetCorpseDBID() && corpse->GetCharID()) {
-		// Looking up the owner scans all clients. Do that only on an
-		// explicit recovery request, never for each corpse on every frame.
-		target.actions = Spire::Move | Spire::Summon;
-		if (!corpse->IsRezzed() && corpse->GetRezExp() > 0) {
-			target.actions |= Spire::Restore;
+		// Returning a corpse reveals its owner's current position. A
+		// visible staff member can recover a corpse without being a
+		// moderation target. Never expose a hidden owner's position.
+		const auto id = corpse->GetCharID();
+		Client *owner = nullptr;
+		if (owners) {
+			if (const auto it = owners->find(id); it != owners->end()) {
+				owner = it->second;
+			}
+		} else {
+			owner = entity_list.GetClientByCharID(id);
 		}
+		if (IsVisibleLiveClient(owner) && owner->AccountID()) {
+			target.recovery_owner = owner;
+		}
+		target.actions = Spire::SavedCorpseActions(target.recovery_owner != nullptr,
+			target.recovery_owner && !owner->IsRezzPending() && !corpse->IsRezzed() && corpse->GetRezExp() > 0);
 	}
 	return target;
 }
@@ -1014,9 +1034,16 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 	return LivePositions().Sample(RuleB(Zone, EnableSpireLivePositions), LiveSource(),
 		params["since"].asUInt(), std::chrono::steady_clock::now(), [](auto emit) {
 			const bool manage = RuleB(Zone, EnableSpireLiveActions);
-			auto visit = [&](const auto &list) {
+			// GetClientByCharID scans the client list. Index visible clients
+			// during the existing visit only when corpse actions are enabled.
+			LiveOwners owners;
+			const bool index_owners = manage && !entity_list.GetCorpseList().empty();
+			if (index_owners) {
+				owners.reserve(entity_list.GetClientList().size());
+			}
+			auto visit = [&](const auto &list, auto describe) {
 				for (const auto &[id, entity] : list) {
-					const auto target = DescribeLive(entity, manage);
+					const auto target = describe(entity);
 					auto *mob = target.mob;
 					if (!mob || id != mob->GetID()) {
 						continue;
@@ -1028,9 +1055,15 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 						target.Key(), target.actions);
 				}
 			};
-			visit(entity_list.GetClientList());
-			visit(entity_list.GetNPCList());
-			visit(entity_list.GetCorpseList());
+			visit(entity_list.GetClientList(), [&](Client *c) {
+				auto target = DescribeLive(c, manage);
+				if (index_owners && target.mob) {
+					owners.emplace(c->CharacterID(), c);
+				}
+				return target;
+			});
+			visit(entity_list.GetNPCList(), [&](NPC *n) { return DescribeLive(n, manage); });
+			visit(entity_list.GetCorpseList(), [&](Corpse *c) { return DescribeLive(c, manage, &owners); });
 		});
 }
 
@@ -1337,8 +1370,7 @@ static const char *BanLivePlayer(Client *client, const std::string &reason)
 		auto ban = database.Prepare(
 			"UPDATE account a JOIN character_data c ON c.account_id = a.id "
 			"SET a.status = -2, a.ban_reason = ?, a.suspend_reason = '', a.suspendeduntil = '9999-12-31 23:59:59' "
-			"WHERE a.id = ? AND c.id = ? AND c.deleted_at IS NULL AND a.status = 0 "
-			"AND (a.suspendeduntil IS NULL OR a.suspendeduntil <= NOW())"
+			"WHERE a.id = ? AND c.id = ? AND c.deleted_at IS NULL AND a.status IN (0, -1)"
 		);
 		if (ban.Execute({std::string_view(reason), account, client->CharacterID()}).RowsAffected() != 1) {
 			return "protected";
@@ -1410,6 +1442,14 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 	if (mob->IsCorpse() && mob->CastToCorpse()->IsBeingLooted()) {
 		return result("busy");
 	}
+	if (kind == Spire::Kind::PlayerCorpse && (action == Spire::Summon || action == Spire::Restore)) {
+		if (!target.recovery_owner) {
+			return result("offline");
+		}
+		if (action == Spire::Restore && target.recovery_owner->IsRezzPending()) {
+			return result("busy");
+		}
+	}
 	if (!(target.actions & action)) {
 		return result("protected");
 	}
@@ -1449,10 +1489,7 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 				return result("invalid");
 			}
 			auto *corpse = mob->CastToCorpse();
-			auto *owner = entity_list.GetClientByCharID(corpse->GetCharID());
-			if (!DescribeLive(owner, true).actions) {
-				return result("offline");
-			}
+			auto *owner = target.recovery_owner;
 			if (action == Spire::Summon) {
 				return result(corpse->MoveForSupport(zone->GetZoneID(), zone->GetInstanceID(), owner->GetPosition(), false) ? "ok" : "failed");
 			}

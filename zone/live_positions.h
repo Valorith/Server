@@ -21,6 +21,24 @@ enum Action : uint32_t {
 	Summon = 64, Restore = 128, Remove = 256
 };
 
+constexpr uint32_t PlayerActions(int status, bool gm)
+{
+	if (gm || (status != 0 && status != -1)) {
+		return 0;
+	}
+	// A temporary suspension can be escalated while the disconnect
+	// is still in flight. Don't offer other actions on that client.
+	return status == -1 ? static_cast<uint32_t>(Ban) : Move | Heal | Kill | Kick | Ban | Summon;
+}
+
+constexpr uint32_t SavedCorpseActions(bool owner_available, bool can_restore)
+{
+	if (!owner_available) {
+		return Move;
+	}
+	return can_restore ? Move | Summon | Restore : Move | Summon;
+}
+
 inline uint32_t ParseAction(std::string_view name)
 {
 	if (name == "move") return Move;

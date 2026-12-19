@@ -29,11 +29,11 @@ An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string enco
 | NPC | `move` 1, `heal` 2, `kill` 4, `depop` 8 |
 | Pet | `move` 1, `heal` 2 |
 | NPC corpse | `move` 1, `remove` 256 |
-| Saved player corpse | `move` 1, `summon` 64, `restore` 128 when XP remains |
+| Saved player corpse | `move` 1, `summon` 64 with an available owner, `restore` 128 when eligible |
 
 - `move` takes a finite `position` object with EQ `x`, `y` and `z` in the same instance. Moving an NPC leaves its spawn record unchanged. A saved corpse’s new location persists.
 - For a player, `summon` uses the confirmed ground position in the editor’s view and the game’s GM summon path. For a player corpse, `summon` uses the owner’s current position in the instance. **Go to player** only moves the editor camera.
 - `kill` follows normal death and quest rules. A kill need not leave a corpse. `depop` starts the normal respawn timer.
-- Staff and GM clients have no available actions. `ban` requires a nonblank `reason` of at most 200 bytes. It checks current account ownership and status before applying a permanent account ban and kicking the player.
-- Looting blocks corpse actions. `remove` destroys an NPC corpse and its remaining loot. Player corpses cannot be removed. Returning a corpse or restoring XP requires its eligible owner online in this instance. XP restoration reuses the support API’s single claim and pending resurrection checks.
+- Staff and GM clients have no direct player actions. `ban` requires a nonblank `reason` of at most 200 bytes. It checks current account ownership and status before applying a permanent account ban and kicking the player. A temporary suspension can be escalated to a ban.
+- Looting blocks corpse actions. `remove` destroys an NPC corpse and its remaining loot. Player corpses cannot be removed. Returning a corpse or restoring XP requires its owner online, visible and alive in this instance, including staff. The sample indexes owners during the client visit. XP restoration reuses the support API’s single claim and pending resurrection checks.
 - Spire records an audit attempt before dispatch. If the connection drops before acknowledgement, check the target and audit log before trying again. Commands are never automatically replayed.
