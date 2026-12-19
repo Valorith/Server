@@ -947,7 +947,7 @@ struct LiveTarget {
 
 	Spire::Identity Key() const
 	{
-		Spire::Identity key{reinterpret_cast<uintptr_t>(mob), mob->GetSpawnTimeStamp(), npc_type, spawn};
+		Spire::Identity key{mob->GetLiveIncarnation(), npc_type, spawn};
 		if (kind == Spire::Kind::Player) {
 			key.subject = mob->CastToClient()->CharacterID();
 			key.owner = mob->CastToClient()->AccountID();
@@ -961,14 +961,9 @@ struct LiveTarget {
 	}
 };
 
-static bool IsVisibleLiveClient(Client *c)
-{
-	return c && c->Connected() && !c->GetHideMe() && !c->IsDead() && !c->IsZoning();
-}
-
 static LiveTarget DescribeLive(Client *c, bool manage)
 {
-	if (!IsVisibleLiveClient(c)) {
+	if (!Spire::IsVisibleClient(c)) {
 		return {};
 	}
 	LiveTarget target{c, Spire::Kind::Player, c->GetName()};
@@ -980,7 +975,7 @@ static LiveTarget DescribeLive(Client *c, bool manage)
 
 static LiveTarget DescribeLive(NPC *n, bool manage)
 {
-	if (!n || n->GetDepop() || n->IsZoneController()) {
+	if (!Spire::IsVisibleNpc(n)) {
 		return {};
 	}
 	const auto access = Spire::DescribeNpc(n->GetOwnerID(), n->GetSwarmOwner(), manage);
@@ -999,7 +994,7 @@ static Client *FindLiveOwner(uint32_t character_id, const LiveOwners *owners)
 	// ID with the active session. Use the same order and visibility as
 	// the sample's owner index, and only scan on an explicit command.
 	for (const auto &[id, client] : entity_list.GetClientList()) {
-		if (client && client->CharacterID() == character_id && IsVisibleLiveClient(client) && client->AccountID()) {
+		if (client && client->CharacterID() == character_id && Spire::IsVisibleClient(client) && client->AccountID()) {
 			return client;
 		}
 	}
@@ -1048,15 +1043,15 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 				owners.reserve(entity_list.GetClientList().size());
 			}
 			auto visit = [&](const auto &list, auto describe) {
-				for (const auto &[id, entity] : list) {
+				for (const auto &[key, entity] : list) {
 					const auto target = describe(entity);
 					auto *mob = target.mob;
-					if (!mob || id != mob->GetID()) {
+					if (!mob || (target.kind != Spire::Kind::Player && key != mob->GetID())) {
 						continue;
 					}
 					const auto &p = mob->GetPosition();
 					const uint8_t texture = target.kind == Spire::Kind::Player ? 0 : mob->GetTexture();
-					emit(id, target.kind, p.x, p.y, p.z, p.w, target.name, target.npc_type, target.spawn,
+					emit(mob->GetID(), target.kind, p.x, p.y, p.z, p.w, target.name, target.npc_type, target.spawn,
 						{mob->GetModel(), mob->GetGender(), texture, mob->GetSize(), mob->GetZOffset(), mob->GetLevel()},
 						target.Key(), target.actions);
 				}
@@ -1294,7 +1289,7 @@ static Json::Value RestoreSupportCorpseExp(Client *client, Corpse *corpse)
 	if (!corpse_id || !character_id || !corpse->IsPlayerCorpse() || corpse->GetCharID() != character_id) {
 		return response;
 	}
-	// A rez offer that is still open would pay the same experience again when accepted.
+	// Let the player finish an open offer. The claim below also covers offers still in transit.
 	if (corpse->IsBeingLooted() || client->IsRezzPending()) {
 		response["status"] = "busy";
 		return response;
@@ -1309,11 +1304,11 @@ static Json::Value RestoreSupportCorpseExp(Client *client, Corpse *corpse)
 		return response;
 	}
 
-	const auto claimed = database.QueryDatabase(fmt::format(
-		"UPDATE character_corpses SET is_rezzed = 1, exp = 0 WHERE id = {} AND charid = {} AND is_rezzed = 0",
-		corpse_id, character_id
-	));
+	const auto claimed = database.ClaimCorpseResurrectionXP(corpse_id, character_id, exp);
 	if (!claimed.Success()) {
+		LogError("Unconfirmed support XP claim for character [{}], corpse [{}], XP [{}]. No award applied.",
+			character_id, corpse_id, exp);
+		response["status"] = "unknown";
 		return response;
 	}
 	if (claimed.RowsAffected() != 1) {
@@ -1343,6 +1338,8 @@ static Json::Value RestoreSupportCorpseExp(Client *client, Corpse *corpse)
 	// The claim above is already saved, so save the award now rather than at the next character save.
 	// The award stays in memory if this fails and is saved later; the claim is kept so it cannot pay twice.
 	if (!database.SaveCharacterData(client, &client->GetPP(), &client->GetEPP())) {
+		LogError("Unconfirmed save after support restored [{}] XP for character [{}], corpse [{}]",
+			exp, character_id, corpse_id);
 		response["status"] = "unconfirmed";
 		return response;
 	}
@@ -1366,13 +1363,32 @@ static Json::Value ApiRestoreSupportCorpseExp(EQ::Net::WebsocketServerConnection
 static LiveTarget FindLiveTarget(Spire::Kind kind, uint16_t id)
 {
 	switch (kind) {
-		case Spire::Kind::Player: return DescribeLive(entity_list.GetClientByID(id), true);
+		case Spire::Kind::Player: return DescribeLive(Spire::FindClient(entity_list.GetClientList(), id), true);
 		case Spire::Kind::NPC:
 		case Spire::Kind::Pet: return DescribeLive(entity_list.GetNPCByID(id), true);
 		case Spire::Kind::PlayerCorpse:
 		case Spire::Kind::NPCCorpse: return DescribeLive(entity_list.GetCorpseByID(id), true);
 	}
 	return {};
+}
+
+// A console flag change can reach the account row before the zone learns
+// about it. Recheck the current owner and privileges only on an explicit
+// player action. Ban includes this guard in its own atomic update.
+static const char *CheckLivePlayer(Client *client)
+{
+	try {
+		auto check = database.Prepare(
+			"SELECT 1 FROM account a JOIN character_data c ON c.account_id = a.id "
+			"WHERE a.id = ? AND c.id = ? AND c.deleted_at IS NULL AND c.gm = 0 AND a.status = 0"
+		);
+		if (check.Execute({client->AccountID(), client->CharacterID()}).RowCount() != 1) {
+			return "protected";
+		}
+	} catch (const std::exception &) {
+		return "failed";
+	}
+	return nullptr;
 }
 
 static const char *BanLivePlayer(Client *client, const std::string &reason)
@@ -1384,7 +1400,7 @@ static const char *BanLivePlayer(Client *client, const std::string &reason)
 		auto ban = database.Prepare(
 			"UPDATE account a JOIN character_data c ON c.account_id = a.id "
 			"SET a.status = -2, a.ban_reason = ?, a.suspend_reason = '', a.suspendeduntil = '9999-12-31 23:59:59' "
-			"WHERE a.id = ? AND c.id = ? AND c.deleted_at IS NULL AND a.status IN (0, -1)"
+			"WHERE a.id = ? AND c.id = ? AND c.deleted_at IS NULL AND c.gm = 0 AND a.status IN (0, -1)"
 		);
 		if (ban.Execute({std::string_view(reason), account, client->CharacterID()}).RowsAffected() != 1) {
 			return "protected";
@@ -1467,6 +1483,11 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 	}
 	if (!(target.actions & action)) {
 		return result("protected");
+	}
+	if (kind == Spire::Kind::Player && action != Spire::Ban) {
+		if (const auto *denied = CheckLivePlayer(mob->CastToClient())) {
+			return result(denied);
+		}
 	}
 
 	switch (action) {

@@ -31,6 +31,7 @@
 #include "zone/petitions.h"
 #include "zone/quest_parser_collection.h"
 #include "zone/raids.h"
+#include "zone/resurrection_xp.h"
 #include "zone/string_ids.h"
 #include "zone/water_map.h"
 #include "zone/worldserver.h"
@@ -47,9 +48,25 @@ extern uint32 numclients;
 
 Entity::Entity()
 {
-	id              = 0;
-	initial_id      = 0;
-	spawn_timestamp = time(nullptr);
+	id               = 0;
+	initial_id       = 0;
+	live_incarnation = 0;
+	spawn_timestamp  = time(nullptr);
+}
+
+// Only the zone event loop observes Live entities. Allocate an identifier
+// on first observation, never from the spawn, movement or depop paths.
+// An address, entity ID and second-resolution timestamp can all be reused.
+uint32 Entity::GetLiveIncarnation()
+{
+	static uint32 next = 0;
+	if (!live_incarnation) {
+		if (++next == 0) {
+			++next;
+		}
+		live_incarnation = next;
+	}
+	return live_incarnation;
 }
 
 Entity::~Entity()
@@ -2113,20 +2130,30 @@ void EntityList::RemoveCorpseByDBID(uint32 dbid)
 	}
 }
 
-int EntityList::RezzAllCorpsesByCharID(uint32 charid)
+bool EntityList::RezzAllCorpsesByCharID(uint32 charid, uint64 &restored)
 {
-	int RezzExp = 0;
-
-	auto it = corpse_list.begin();
-	while (it != corpse_list.end()) {
-		if (it->second->GetCharID() == charid) {
-			RezzExp += it->second->GetRezExp();
-			it->second->IsRezzed(true);
-			it->second->CompleteResurrection();
+	bool complete = true;
+	restored = 0;
+	for (const auto &[id, corpse] : corpse_list) {
+		if (corpse->GetCharID() != charid || corpse->IsDepopping() || corpse->IsRezzed()) {
+			continue;
 		}
-		++it;
+		// The snapshot loaded while summoning can predate a claim in the source zone.
+		const auto claim = ResurrectionXP::Claim(
+			database, corpse->GetCorpseDBID(), charid, corpse->GetRezExp(), 100, false, false
+		);
+		if (claim.status != ResurrectionXP::Status::Claimed) {
+			if (claim.status == ResurrectionXP::Status::Error) {
+				LogError("Unconfirmed mass resurrection XP claim for character [{}], corpse [{}]. No award applied.",
+					charid, corpse->GetCorpseDBID());
+			}
+			complete = false;
+			continue;
+		}
+		restored += claim.experience;
+		corpse->CompleteResurrection();
 	}
-	return RezzExp;
+	return complete;
 }
 
 Group *EntityList::GetGroupByMob(Mob *mob)

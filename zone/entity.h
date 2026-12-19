@@ -113,6 +113,7 @@ public:
 	inline const uint16& GetInitialId() const { return initial_id; }
 	inline const uint16& GetID() const { return id; }
 	inline const time_t& GetSpawnTimeStamp() const { return spawn_timestamp; }
+	uint32 GetLiveIncarnation();
 
 	virtual const char* GetName() { return ""; }
 	bool CheckCoordLosNoZLeaps(float cur_x, float cur_y, float cur_z, float trg_x, float trg_y, float trg_z, float perwalk=1);
@@ -132,6 +133,7 @@ protected:
 private:
 	uint16 id;
 	uint16 initial_id;
+	uint32 live_incarnation;
 	time_t spawn_timestamp;
 };
 
@@ -238,7 +240,7 @@ public:
 	Doors *GetDoorsByDBID(uint32 id);
 	void RemoveAllCorpsesByCharID(uint32 charid);
 	void RemoveCorpseByDBID(uint32 dbid);
-	int RezzAllCorpsesByCharID(uint32 charid);
+	bool RezzAllCorpsesByCharID(uint32 charid, uint64 &restored);
 	void DespawnGridNodes(int32 grid_id);
 	bool IsMobInZone(Mob *who);
 	void ClearClientPetitionQueue();

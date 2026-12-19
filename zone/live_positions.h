@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/bodytypes.h"
 #include "common/json/json.h"
 #include "fmt/format.h"
 
@@ -38,6 +39,44 @@ constexpr uint32_t SavedCorpseActions(bool owner_available, bool can_restore)
 		return Move;
 	}
 	return can_restore ? Move | Summon | Restore : Move | Summon;
+}
+
+// Offline buyers and traders are connected Client clones without a game
+// stream. They must never be selected as a live player or recovery owner.
+template<typename Client>
+bool IsVisibleClient(Client *c)
+{
+	return c && c->GetID() && c->Connected() && !c->IsOffline() && !c->GetHideMe() && !c->IsDead() && !c->IsZoning();
+}
+
+template<typename NPC>
+bool IsVisibleNpc(NPC *n)
+{
+	// Trap::CreateHiddenTrigger keeps a raw pointer to its type 500
+	// helper. As in zone state saving, exclude engine-owned entities.
+	if (!n || n->GetDepop() || n->IsZoneController() || n->GetNPCTypeID() == 500 || !n->IsTargetable()) {
+		return false;
+	}
+	const auto body = n->GetBodyType();
+	return body != BodyType::NoTarget && body != BodyType::NoTarget2 && body < BodyType::InvisibleMan &&
+		!n->IsAura() && !n->IsHorse() && !n->IsTrap() && !n->IsBot() && !n->IsMerc();
+}
+
+// ClearHover changes the client ID while the client list retains the
+// original key. Only fall back to a scan on an explicit player command.
+template<typename Client>
+Client *FindClient(const std::unordered_map<uint16_t, Client *> &clients, uint16_t id)
+{
+	const auto it = clients.find(id);
+	if (it != clients.end() && it->second && it->second->GetID() == id) {
+		return it->second;
+	}
+	for (const auto &[key, client] : clients) {
+		if (client && client->GetID() == id) {
+			return client;
+		}
+	}
+	return nullptr;
 }
 
 struct NpcAccess {
@@ -96,12 +135,10 @@ inline std::optional<Destination> ReadDestination(const Json::Value &point, floa
 	return Destination{point["x"].asFloat(), point["y"].asFloat(), static_cast<float>(z)};
 }
 
-// Numeric only. Neither the object address nor character, account or saved
-// corpse IDs leave the zone. The wire token identifies this observation.
+// Only the observation token goes on the wire. Keep the lifetime, character,
+// account and saved corpse IDs inside the zone.
 struct Identity {
-	uintptr_t object;
-	int64_t spawned;
-	uint32_t subject, owner;
+	uint32_t incarnation, subject, owner;
 	bool operator==(const Identity &) const = default;
 };
 

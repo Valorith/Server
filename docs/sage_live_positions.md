@@ -11,7 +11,9 @@ Both methods require the zone WebSocket API’s loopback support identity, acces
 
 ## Hosting
 
-Upgrade Spire and Server together. Serve the editor over HTTPS. On hosted Spire, pin `SPIRE_LIVE_CONNECTION_ID` to the operator-managed database connection for this World and set `SPIRE_LIVE_WORLD_PORT` to its console port (default 9000). Grant view and GM access separately. The browser only contacts Spire.
+Upgrade World and all zone processes together, then install the matching Spire build. Mixed zone versions can disagree about resurrection awards, even with Live disabled. Ordinary resurrection offers retain their packet format. An explicit offer of the GM reserve adds one byte to the internal request that World forwards. Game clients need no update.
+
+Serve the editor over HTTPS. On hosted Spire, pin `SPIRE_LIVE_CONNECTION_ID` to the operator-managed database connection for this World and set `SPIRE_LIVE_WORLD_PORT` to its console port (default 9000). Grant view and GM access separately. The browser only contacts Spire.
 
 When Spire and EQEmu share a host, Spire connects to loopback directly. When they run on separate hosts, configure `SPIRE_LIVE_SOCKS5_PORT` on Spire for a private SSH dynamic forward to the game host. Restrict the forwarding account to the World console and zone API ports on game-host loopback. Isolate the local forward from untrusted processes. All zones must be reachable on that same game host. Keep the console and WebSocket ports off public networks. See `docs/development/sage-scene-tools.md` in the matching Spire release for deployment details.
 
@@ -22,7 +24,7 @@ Spire shares one WebSocket per watched instance. It calls `get_live_positions` w
 An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string encodes a compact JSON array. The editor discards IDs in `removed`.
 
 - Each new entity or metadata change sends `[entity ID, kind, x, y, z, heading, name, NPC type ID, spawn2 ID, model race, gender, skin texture, size, Z offset, level, token, actions]`. Kinds 0–4 represent player, NPC, pet, NPC corpse and player corpse respectively. An absent NPC or spawn ID is zero. Model race includes illusions and model overrides. The editor subtracts the offset from server Z for foot placement.
-- Movement alone sends `[entity ID, x, y, z, heading]`. Equipment is omitted. Hidden, zoning or dead clients and the zone controller are excluded. Corpses are independent targets, even when they inherit the ID of an entity that just died.
+- Movement alone sends `[entity ID, x, y, z, heading]`. Equipment is omitted. The feed skips hidden, offline, zoning and dead clients. It excludes untargetable NPCs and internal helpers such as trap triggers, mounts and the zone controller. Corpses are independent targets, even when they inherit the ID of an entity that just died.
 - The handler adds no gameplay update hook, timer, background worker or position writes. When watched, one comparison snapshot serves the zone process. Client, NPC and corpse lists are visited at most once every 180 ms across callers. No scan runs without a request.
 
 ## GM actions
@@ -42,6 +44,15 @@ An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string enco
 - Sage offers player `summon` only in Play. At confirmation it sends `play_feet` with the local Play model’s feet in EQ axes. The zone adds the target’s current `GetZOffset()` and uses `GMSummon` in this instance. It rejects a Teleport `position`, missing axes and out-of-range coordinates. Play runs in the browser. The zone checks permissions and coordinates but has no independent copy of that local model.
 - For a player corpse, `summon` (Return to owner) takes no coordinates and uses the owner’s current position in the instance. **Go to player** only moves the editor camera.
 - `kill` follows normal death and quest rules. A kill need not leave a corpse. `depop` starts the normal respawn timer.
-- Staff and GM clients have no direct player actions. `ban` requires a nonblank `reason` of at most 200 bytes. It checks current account ownership and status before applying a permanent account ban and kicking the player. A temporary suspension can be escalated to a ban.
+- Staff and GM clients have no direct player actions. The zone rechecks current character ownership, GM flag and account status in the database on each player command. A permanent `ban` checks these in the same update that sets the ban. It requires a nonblank `reason` of at most 200 bytes and kicks the player on success. A temporary suspension can be escalated to a ban.
 - Looting blocks corpse actions. `remove` destroys an NPC corpse and its remaining loot. Player corpses cannot be removed. Returning a corpse or restoring XP requires its owner online, visible and alive in this instance, including staff. The sample indexes owners during the client visit. XP restoration reuses the support API’s single claim and pending resurrection checks.
 - Spire records an audit attempt before dispatch. If the connection drops before acknowledgement, check the target and audit log before trying again. Commands are never automatically replayed.
+
+## Corpse recovery
+
+The following safeguards apply to gameplay even when both Live rules are off.
+
+- Spells, hover resurrection, scripted mass resurrection and support recovery share a conditional XP claim keyed by corpse ID, owner and offered amount. The first successful claim consumes the award. A delayed offer can still move the player or apply spell effects, but cannot pay a missing or consumed award. An explicit GM reserve is separate and can be used once.
+- The zone matches completions by corpse database ID. If the owner finishes looting during a pending XP offer, the empty corpse stays until the owner accepts or declines. Inspecting another player’s corpse as a GM leaves it intact.
+- A save cannot reopen a claim. A former zone cannot save, expire or relocate a corpse after it moves to another zone or instance. Mass summon checks local saves, then moves and reads the destination rows in a transaction before retiring the original entities.
+- If a support claim cannot be confirmed, the zone logs the error and grants no XP. Check the database and zone log before acting on an `unknown` result. An `unconfirmed` save means XP was awarded in memory. Check the character’s saved XP before attempting any manual adjustment.

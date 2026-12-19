@@ -253,9 +253,7 @@ Client::Client() : Mob(
 	// initialise haste variable
 	m_tradeskill_object = nullptr;
 	delaytimer = false;
-	PendingRezzXP = -1;
-	PendingRezzDBID = 0;
-	PendingRezzSpellID = 0;
+	ClearPendingRezz();
 	numclients++;
 	// emuerror;
 	UpdateWindowTitle(nullptr);
@@ -567,9 +565,7 @@ Client::Client(EQStreamInterface *ieqs) : Mob(
 	// initialise haste variable
 	m_tradeskill_object = nullptr;
 	delaytimer = false;
-	PendingRezzXP = -1;
-	PendingRezzDBID = 0;
-	PendingRezzSpellID = 0;
+	ClearPendingRezz();
 	numclients++;
 	// emuerror;
 	UpdateWindowTitle(nullptr);
@@ -706,6 +702,9 @@ Client::Client(EQStreamInterface *ieqs) : Mob(
 }
 
 Client::~Client() {
+	if (PendingRezzLootID && zone) {
+		FinishPendingRezzLoot();
+	}
 	entity_list.RemoveMobFromCloseLists(this);
 	m_close_mobs.clear();
 
@@ -5996,33 +5995,22 @@ int	Client::LDoNChest_SkillCheck(NPC *target, int skill)
 
 void Client::SummonAndRezzAllCorpses()
 {
-	PendingRezzXP = -1;
-
-	auto Pack = new ServerPacket(ServerOP_DepopAllPlayersCorpses, sizeof(ServerDepopAllPlayersCorpses_Struct));
-
-	ServerDepopAllPlayersCorpses_Struct *sdapcs = (ServerDepopAllPlayersCorpses_Struct*)Pack->pBuffer;
-
-	sdapcs->CharacterID = CharacterID();
-	sdapcs->ZoneID = zone->GetZoneID();
-	sdapcs->InstanceID = zone->GetInstanceID();
-
-	worldserver.SendPacket(Pack);
-
-	safe_delete(Pack);
-
-	entity_list.RemoveAllCorpsesByCharID(CharacterID());
-
-	int CorpseCount = database.SummonAllCharacterCorpses(CharacterID(), zone->GetZoneID(), zone->GetInstanceID(), GetPosition());
-	if(CorpseCount <= 0)
-	{
-		Message(Chat::Yellow, "You have no corpses to summnon.");
+	const int count = database.SummonAllCharacterCorpses(*this, GetPosition());
+	if (count <= 0) {
+		Message(Chat::Yellow, count ? "Unable to summon your corpses." : "You have no corpses to summon.");
 		return;
 	}
 
-	int RezzExp = entity_list.RezzAllCorpsesByCharID(CharacterID());
-
-	if(RezzExp > 0)
-		SetEXP(ExpSource::Resurrection, GetEXP() + RezzExp, GetAAXP(), true);
+	ClearPendingRezz();
+	uint64 restored = 0;
+	const bool complete = entity_list.RezzAllCorpsesByCharID(CharacterID(), restored);
+	if (restored > 0) {
+		SetEXP(ExpSource::Resurrection, GetEXP() + restored, GetAAXP(), true);
+	}
+	if (!complete) {
+		Message(Chat::Yellow, "Some of your corpses could not be resurrected.");
+		return;
+	}
 
 	Message(Chat::Yellow, "All your corpses have been summoned to your feet and have received a 100% resurrection.");
 }
@@ -6033,21 +6021,9 @@ void Client::SummonAllCorpses(const glm::vec4& position)
 	if(IsOrigin(position) && position.w == 0.0f)
 		summonLocation = GetPosition();
 
-	auto Pack = new ServerPacket(ServerOP_DepopAllPlayersCorpses, sizeof(ServerDepopAllPlayersCorpses_Struct));
-
-	ServerDepopAllPlayersCorpses_Struct *sdapcs = (ServerDepopAllPlayersCorpses_Struct*)Pack->pBuffer;
-
-	sdapcs->CharacterID = CharacterID();
-	sdapcs->ZoneID = zone->GetZoneID();
-	sdapcs->InstanceID = zone->GetInstanceID();
-
-	worldserver.SendPacket(Pack);
-
-	safe_delete(Pack);
-
-	entity_list.RemoveAllCorpsesByCharID(CharacterID());
-
-	database.SummonAllCharacterCorpses(CharacterID(), zone->GetZoneID(), zone->GetInstanceID(), summonLocation);
+	if (database.SummonAllCharacterCorpses(*this, summonLocation) < 0) {
+		Message(Chat::Yellow, "Unable to summon your corpses.");
+	}
 }
 
 void Client::DepopAllCorpses()

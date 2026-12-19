@@ -49,6 +49,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include "zone/queryserv.h"
 #include "zone/quest_parser_collection.h"
 #include "zone/raids.h"
+#include "zone/resurrection_xp.h"
 #include "zone/shared_task_zone_messaging.h"
 #include "zone/string_ids.h"
 #include "zone/titles.h"
@@ -978,9 +979,15 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p)
 		break;
 	}
 	case ServerOP_RezzPlayer: {
+		if (pack->size < sizeof(RezzPlayer_Struct)) {
+			break;
+		}
 		RezzPlayer_Struct* srs = (RezzPlayer_Struct*)pack->pBuffer;
 		if (srs->rezzopcode == OP_RezzRequest)
 		{
+			if (!IsValidSpell(srs->rez.spellid)) {
+				break;
+			}
 			// The Rezz request has arrived in the zone the player to be rezzed is currently in,
 			// so we send the request to their client which will bring up the confirmation box.
 			Client* client = entity_list.GetClientByName(srs->rez.your_name);
@@ -999,7 +1006,8 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p)
 				}
 				//pendingrezexp is the amount of XP on the corpse. Setting it to a value >= 0
 				//also serves to inform Client::OPRezzAnswer to expect a packet.
-				client->SetPendingRezzData(srs->exp, srs->dbid, srs->rez.spellid, srs->rez.corpse_name);
+				const bool gm_exp = ResurrectionXP::HasGMReserve(pack->pBuffer, pack->size, sizeof(RezzPlayer_Struct));
+				client->SetPendingRezzData(srs->exp, srs->dbid, srs->rez.spellid, gm_exp);
 				LogSpells("[WorldServer::HandleMessage] OP_RezzRequest in zone [{}] for [{}] spellid [{}]",
 					zone->GetShortName(), client->GetName(), srs->rez.spellid);
 				auto outapp = new EQApplicationPacket(OP_RezzRequest,
@@ -1011,19 +1019,11 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p)
 			}
 		}
 		if (srs->rezzopcode == OP_RezzComplete) {
-			// We get here when the Rezz complete packet has come back via the world server
-			// to the zone that the corpse is in.
-			Corpse* corpse = entity_list.GetCorpseByName(srs->rez.corpse_name);
-			if (corpse && corpse->IsCorpse()) {
-				LogSpells("[WorldServer::HandleMessage] OP_RezzComplete received in zone [{}] for corpse [{}]",
-					zone->GetShortName(), srs->rez.corpse_name);
-
-				LogSpells("[WorldServer::HandleMessage] Found corpse. Marking corpse as rezzed if needed");
-				// I don't know why Rezzed is not set to true in CompleteRezz().
-				if (!IsEffectInSpell(srs->rez.spellid, SpellEffect::SummonToCorpse)) {
-					corpse->IsRezzed(true);
-					corpse->CompleteResurrection();
-				}
+			// The accepting zone already persisted the claim. A legacy, name-only
+			// notification cannot safely identify the in-memory corpse to update.
+			if (auto *corpse = ResurrectionXP::FindCorpse(entity_list, srs->dbid)) {
+				LogSpells("OP_RezzComplete received in zone [{}] for corpse [{}]", zone->GetShortName(), srs->dbid);
+				corpse->CompleteResurrection();
 			}
 		}
 
@@ -4756,10 +4756,14 @@ bool WorldServer::SendVoiceMacro(Client* From, uint32 Type, char* Target, uint32
 	return Ret;
 }
 
-bool WorldServer::RezzPlayer(EQApplicationPacket* rpack, uint32 rezzexp, uint32 dbid, uint16 opcode)
+bool WorldServer::RezzPlayer(EQApplicationPacket* rpack, uint32 rezzexp, uint32 dbid, uint16 opcode, bool gm_exp)
 {
 	LogSpells("rezzexp is [{}] (0 is normal for RezzComplete", rezzexp);
-	auto pack = new ServerPacket(ServerOP_RezzPlayer, sizeof(RezzPlayer_Struct));
+	const bool use_reserve = gm_exp && rezzexp && opcode == OP_RezzRequest;
+	auto pack = new ServerPacket(ServerOP_RezzPlayer, sizeof(RezzPlayer_Struct) + (use_reserve ? 1 : 0));
+	if (use_reserve) {
+		pack->pBuffer[sizeof(RezzPlayer_Struct)] = ResurrectionXP::GMReserve;
+	}
 	RezzPlayer_Struct* sem = (RezzPlayer_Struct*)pack->pBuffer;
 	sem->rezzopcode = opcode;
 	sem->rez = *(Resurrect_Struct*)rpack->pBuffer;

@@ -108,6 +108,12 @@ public:
 	bool Process();
 	bool Save();
 	bool MoveForSupport(uint32 destination, uint16 instance, const glm::vec4 &position, bool world_spawn);
+	void RetireAfterMove()
+	{
+		// Prevent the destructor from saving the old position over a completed move.
+		m_corpse_db_id = 0;
+		m_player_corpse_depop = true;
+	}
 
 	uint32 GetCharID() { return m_character_id; }
 

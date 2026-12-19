@@ -22,6 +22,7 @@ set(tests_headers
 	ipc_mutex_test.h
 	live_positions_test.h
 	memory_mapped_file_test.h
+	resurrection_xp_test.h
 	reward_selection_test.h
 	string_util_test.h
 	skills_util_test.h

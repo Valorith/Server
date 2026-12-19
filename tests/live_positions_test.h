@@ -17,6 +17,9 @@ public:
 		TEST_ADD(LivePositionsTest::DistinguishesRecoveryFromModeration);
 		TEST_ADD(LivePositionsTest::PlacesPlayerAtPlayFeet);
 		TEST_ADD(LivePositionsTest::ClassifiesSwarmPets);
+		TEST_ADD(LivePositionsTest::ExcludesServerHelpers);
+		TEST_ADD(LivePositionsTest::TracksOnlineClientsAfterHover);
+		TEST_ADD(LivePositionsTest::RejectsRecycledIncarnations);
 	}
 
 private:
@@ -70,7 +73,7 @@ private:
 		Spire::Positions positions;
 		auto now = Clock::now();
 		Spire::Source source{4, 31, 1};
-		Spire::Identity actor{10, 20, 30, 40};
+		Spire::Identity actor{10, 30, 40};
 		auto visit = [&](auto emit) {
 			emit(1, Spire::Kind::Player, 1, 2, 3, 4, "Scout", 0, 0, {1, 0, 0, 6, 3}, actor, Spire::Move | Spire::Kick);
 		};
@@ -123,6 +126,85 @@ private:
 		TEST_ASSERT(Spire::DescribeNpc(0, 42, false).actions == 0);
 	}
 
+	void ExcludesServerHelpers() {
+		struct Npc {
+			uint32_t type = 1001;
+			bool aura = false, mount = false, depop = false;
+			uint8_t body = BodyType::Humanoid;
+			bool targetable = true;
+			uint8_t GetBodyType() const { return body; }
+			bool IsTargetable() const { return targetable; }
+			uint32_t GetNPCTypeID() const { return type; }
+			bool GetDepop() const { return depop; }
+			bool IsZoneController() const { return type == 10; }
+			bool IsAura() const { return aura; }
+			bool IsHorse() const { return mount; }
+			bool IsTrap() const { return false; }
+			bool IsBot() const { return false; }
+			bool IsMerc() const { return false; }
+		};
+		Npc npc, helper{500}, controller{10}, aura{1001, true}, horse{1001, false, true};
+		TEST_ASSERT(Spire::IsVisibleNpc(&npc));
+		TEST_ASSERT(!Spire::IsVisibleNpc(&helper));
+		TEST_ASSERT(!Spire::IsVisibleNpc(&controller));
+		TEST_ASSERT(!Spire::IsVisibleNpc(&aura));
+		TEST_ASSERT(!Spire::IsVisibleNpc(&horse));
+		for (auto body : {BodyType::NoTarget, BodyType::NoTarget2, BodyType::InvisibleMan, BodyType::Special}) {
+			npc.body = body;
+			TEST_ASSERT(!Spire::IsVisibleNpc(&npc));
+		}
+		npc.body = BodyType::Humanoid;
+		npc.targetable = false;
+		TEST_ASSERT(!Spire::IsVisibleNpc(&npc));
+		npc.targetable = true;
+		npc.depop = true;
+		TEST_ASSERT(!Spire::IsVisibleNpc(&npc));
+	}
+
+	void TracksOnlineClientsAfterHover() {
+		struct Player {
+			uint16_t id;
+			bool offline = false;
+			uint16_t GetID() const { return id; }
+			bool Connected() const { return true; }
+			bool IsOffline() const { return offline; }
+			bool GetHideMe() const { return false; }
+			bool IsDead() const { return false; }
+			bool IsZoning() const { return false; }
+		};
+		Player live{41}, trader{7, true};
+		std::unordered_map<uint16_t, Player *> clients{{41, &live}, {7, &trader}};
+		TEST_ASSERT(Spire::IsVisibleClient(Spire::FindClient(clients, 41)));
+		TEST_ASSERT(!Spire::IsVisibleClient(Spire::FindClient(clients, 7)));
+		live.id = 0;
+		TEST_ASSERT(!Spire::IsVisibleClient(&live));
+		live.id = 42;
+		TEST_ASSERT(!Spire::FindClient(clients, 41));
+		TEST_ASSERT(Spire::FindClient(clients, 42) == &live);
+		TEST_ASSERT(Spire::IsVisibleClient(&live));
+	}
+
+	void RejectsRecycledIncarnations() {
+		using namespace std::chrono_literals;
+		Spire::Positions positions;
+		const auto now = Clock::now();
+		const Spire::Source source{4, 0, 0};
+		Spire::Identity actor{1, 1234, 7};
+		Spire::Appearance appearance{36, 2, 0, 3, 1, 5};
+		auto visit = [&](auto emit) {
+			emit(5, Spire::Kind::NPC, 1, 2, 3, 4, "a_rat000", 1234, 7, appearance, actor, Spire::Depop);
+		};
+		const auto token = Changes(positions.Sample(true, source, 0, now, visit))[0][15].asUInt();
+		// An illusion keeps the target. Recreating the same NPC must
+		// immediately invalidate commands, even before the next sample.
+		appearance.model = 54;
+		TEST_ASSERT(Changes(positions.Sample(true, source, 1, now + 200ms, visit))[0][15].asUInt() == token);
+		++actor.incarnation;
+		TEST_ASSERT(!positions.CanAct(source, 5, Spire::Kind::NPC, actor, token, Spire::Depop, now + 201ms));
+		const auto next = Changes(positions.Sample(true, source, 2, now + 400ms, visit))[0][15].asUInt();
+		TEST_ASSERT(next != token && positions.CanAct(source, 5, Spire::Kind::NPC, actor, next, Spire::Depop, now + 400ms));
+	}
+
 	void DistinguishesRecoveryFromModeration() {
 		TEST_ASSERT(Spire::PlayerActions(0, false) == (Spire::Move | Spire::Heal | Spire::Kill | Spire::Kick | Spire::Ban | Spire::Summon));
 		TEST_ASSERT(Spire::PlayerActions(-1, false) == Spire::Ban);
@@ -139,7 +221,7 @@ private:
 		Spire::Positions positions;
 		auto now = Clock::now();
 		Spire::Source source{4, 0, 0};
-		Spire::Identity key{12, 13, 14, 0};
+		Spire::Identity key{12, 14, 0};
 		auto kind = Spire::Kind::NPC;
 		uint32_t mask = Spire::Kill | Spire::Move;
 		auto visit = [&](auto emit) {

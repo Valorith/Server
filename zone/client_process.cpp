@@ -35,6 +35,7 @@
 #include "zone/petitions.h"
 #include "zone/queryserv.h"
 #include "zone/quest_parser_collection.h"
+#include "zone/resurrection_xp.h"
 #include "zone/string_ids.h"
 #include "zone/water_map.h"
 #include "zone/worldserver.h"
@@ -1131,20 +1132,56 @@ uint8 Client::WithCustomer(uint16 NewCustomer){
 	return 0;
 }
 
-void Client::OPRezzAnswer(uint32 Action, uint32 SpellID, uint16 ZoneID, uint16 InstanceID, float x, float y, float z)
+bool Client::DeferLootedCorpseDeletion(Corpse &corpse)
 {
-	if(PendingRezzXP < 0) {
+	if (!IsRezzPending() || PendingRezzXP <= 0 || !PendingRezzDBID ||
+		PendingRezzDBID != corpse.GetCorpseDBID() || CharacterID() != corpse.GetCharID()) {
+		return false;
+	}
+	// Acceptance needs this row for its conditional claim. Remember the local
+	// entity ID as well, so a summon cannot transfer deletion to another copy.
+	PendingRezzLootID = corpse.GetID();
+	return PendingRezzLootID != 0;
+}
+
+void Client::FinishPendingRezzLoot()
+{
+	auto *corpse = entity_list.GetCorpseByID(PendingRezzLootID);
+	if (ResurrectionXP::CanDeleteAfterLoot(corpse, PendingRezzDBID, CharacterID())) {
+		corpse->Delete();
+	}
+}
+
+bool Client::OPRezzAnswer(uint32 Action, uint32 SpellID, uint16 ZoneID, uint16 InstanceID, float x, float y, float z)
+{
+	if (PendingRezzXP < 0 || !IsValidSpell(PendingRezzSpellID)) {
+		ClearPendingRezz();
 		// pendingrezexp is set to -1 if we are not expecting an OP_RezzAnswer
 		LogSpells("Unexpected OP_RezzAnswer. Ignoring it");
 		Message(Chat::Red, "You have already been resurrected.\n");
-		return;
+		return false;
 	}
 
-	if (Action == 1)
+	bool complete_corpse = false;
+	if (Action == ResurrectionActions::Accept)
 	{
-		// Mark the corpse as rezzed in the database, just in case the corpse has buried, or the zone the
-		// corpse is in has shutdown since the rez spell was cast.
-		database.MarkCorpseAsResurrected(PendingRezzDBID);
+		// World can deliver an offer after support already restored this corpse. Only the
+		// winner may pay XP or tell the corpse zone to save a completed resurrection.
+		const auto claim = ResurrectionXP::Claim(
+			database, PendingRezzDBID, CharacterID(), PendingRezzXP,
+			spells[PendingRezzSpellID].base_value[0], PendingRezzGMXP,
+			IsEffectInSpell(PendingRezzSpellID, SpellEffect::SummonToCorpse)
+		);
+		complete_corpse = claim.status == ResurrectionXP::Status::Claimed;
+		if (PendingRezzLootID && complete_corpse) {
+			FinishPendingRezzLoot();
+		}
+		if (claim.status == ResurrectionXP::Status::Error) {
+			LogError("Failed to claim resurrection XP for character [{}], corpse [{}]", CharacterID(), PendingRezzDBID);
+			Message(Chat::Red, "Your resurrection experience could not be confirmed.");
+		} else if (claim.status == ResurrectionXP::Status::Unavailable && PendingRezzXP > 0) {
+			Message(Chat::Yellow, "The experience from this corpse is no longer available.");
+		}
 		LogSpells("Player [{}] got a [{}] Rezz spellid [{}] in zone[{}] instance id [{}]",
 				name, (uint16)spells[SpellID].base_value[0],
 				SpellID, ZoneID, InstanceID);
@@ -1210,10 +1247,8 @@ void Client::OPRezzAnswer(uint32 Action, uint32 SpellID, uint16 ZoneID, uint16 I
 			SetEndurance(GetMaxEndurance() / 20);
 		}
 
-		if(spells[SpellID].base_value[0] < 100 && spells[SpellID].base_value[0] > 0 && PendingRezzXP > 0) {
-			SetEXP(ExpSource::Resurrection, ((int)(GetEXP()+((float)((PendingRezzXP / 100) * spells[SpellID].base_value[0])))), GetAAXP(), true);
-		} else if (spells[SpellID].base_value[0] == 100 && PendingRezzXP > 0) {
-			SetEXP(ExpSource::Resurrection, (GetEXP() + PendingRezzXP), GetAAXP(), true);
+		if (claim.experience > 0) {
+			SetEXP(ExpSource::Resurrection, static_cast<uint64>(GetEXP()) + claim.experience, GetAAXP(), true);
 		}
 
 		//Was sending the packet back to initiate client zone...
@@ -1221,8 +1256,11 @@ void Client::OPRezzAnswer(uint32 Action, uint32 SpellID, uint16 ZoneID, uint16 I
 		MovePC(ZoneID, InstanceID, x, y, z, GetHeading(), 0, ZoneSolicited);
 		entity_list.RefreshClientXTargets(this);
 	}
-	PendingRezzXP = -1;
-	PendingRezzSpellID = 0;
+	else if (PendingRezzLootID && Action == ResurrectionActions::Decline) {
+		FinishPendingRezzLoot();
+	}
+	ClearPendingRezz();
+	return complete_corpse;
 }
 
 void Client::OPTGB(const EQApplicationPacket *app)
@@ -2276,18 +2314,17 @@ void Client::HandleRespawnFromHover(uint32 Option)
 	{
 		if (is_rez)
 		{
-			if (PendingRezzXP < 0 || PendingRezzSpellID == 0)
+			if (PendingRezzXP < 0 || !IsValidSpell(PendingRezzSpellID))
 			{
+				ClearPendingRezz();
 				LogSpells("Unexpected Rezz from hover request");
 				safe_delete(default_to_bind);
 				return;
 			}
 			SetHP(GetMaxHP() / 5);
 
-			Corpse* corpse = entity_list.GetCorpseByName(PendingRezzCorpseName.c_str());
-
-			if (corpse)
-			{
+			const auto corpse_id = PendingRezzDBID;
+			if (auto *corpse = ResurrectionXP::FindCorpse(entity_list, corpse_id)) {
 				m_Position.x = corpse->GetX();
 				m_Position.y = corpse->GetY();
 				m_Position.z = corpse->GetZ();
@@ -2309,22 +2346,21 @@ void Client::HandleRespawnFromHover(uint32 Option)
 
 			ClearHover();
 			SendHPUpdate();
-			OPRezzAnswer(1, PendingRezzSpellID, zone->GetZoneID(), zone->GetInstanceID(), GetX(), GetY(), GetZ());
+			const bool complete_corpse = OPRezzAnswer(
+				ResurrectionActions::Accept, PendingRezzSpellID, zone->GetZoneID(), zone->GetInstanceID(), GetX(), GetY(), GetZ()
+			);
 
-			if (corpse && corpse->IsCorpse())
-			{
-				LogSpells("Hover Rez in zone [{}] for corpse [{}]",
-						zone->GetShortName(), PendingRezzCorpseName.c_str());
-
-				LogSpells("Found corpse. Marking corpse as rezzed");
-
-				corpse->IsRezzed(true);
-				corpse->CompleteResurrection();
+			// Awarding XP can invoke scripts which remove or replace the corpse.
+			if (complete_corpse) {
+				if (auto *corpse = ResurrectionXP::FindCorpse(entity_list, corpse_id)) {
+					LogSpells("Hover Rez in zone [{}] for corpse [{}]", zone->GetShortName(), corpse_id);
+					corpse->CompleteResurrection();
+				}
 			}
 		}
 		else //Not rez
 		{
-			PendingRezzSpellID = 0;
+			ClearPendingRezz();
 
 			auto outapp = new EQApplicationPacket(OP_ZonePlayerToBind, sizeof(ZonePlayerToBind_Struct) +
 										       chosen->name.length() + 1);

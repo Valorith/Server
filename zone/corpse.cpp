@@ -711,28 +711,30 @@ bool Corpse::Save()
 			m_Position,
 			m_consented_guild_id
 		);
-	}
-	else {
-		m_corpse_db_id = database.UpdateCharacterCorpse(
-			m_corpse_db_id,
-			m_character_id,
-			corpse_name,
-			zone->GetZoneID(),
-			zone->GetInstanceID(),
-			ce,
-			m_Position,
-			m_consented_guild_id,
-			IsRezzed()
-		);
+		return m_corpse_db_id != 0;
 	}
 
-	return true;
+	// Abort a move on a failed save. Losing the ID would make the next save
+	// insert a second corpse instead of updating the original.
+	return database.UpdateCharacterCorpse(
+		m_corpse_db_id,
+		m_character_id,
+		corpse_name,
+		zone->GetZoneID(),
+		zone->GetInstanceID(),
+		ce,
+		m_Position,
+		m_consented_guild_id,
+		IsRezzed()
+	) == m_corpse_db_id;
 }
 
 void Corpse::Delete()
 {
 	if (IsPlayerCorpse() && m_corpse_db_id != 0) {
-		database.DeleteCharacterCorpse(m_corpse_db_id);
+		if (!zone || !database.ExpireCharacterCorpse(m_corpse_db_id, zone->GetZoneID(), zone->GetInstanceID(), false)) {
+			return;
+		}
 	}
 
 	m_corpse_db_id        = 0;
@@ -742,7 +744,9 @@ void Corpse::Delete()
 void Corpse::Bury()
 {
 	if (IsPlayerCorpse() && m_corpse_db_id != 0) {
-		database.BuryCharacterCorpse(m_corpse_db_id);
+		if (!zone || !database.ExpireCharacterCorpse(m_corpse_db_id, zone->GetZoneID(), zone->GetInstanceID(), true)) {
+			return;
+		}
 	}
 
 	m_corpse_db_id        = 0;
@@ -1036,22 +1040,17 @@ bool Corpse::Process()
 			m_corpse_decay_timer.Disable();
 			return false;
 		}
-		/* Client */
-		if (!RuleB(Zone, EnableShadowrest)) {
-			Delete();
+		const bool bury = RuleB(Zone, EnableShadowrest);
+		if (!database.ExpireCharacterCorpse(m_corpse_db_id, zone->GetZoneID(), zone->GetInstanceID(), bury)) {
+			LogError("Unable to expire [{}] player corpse", GetName());
+			m_corpse_decay_timer.Start(30000);
+			return true;
 		}
-		else {
-			if (database.BuryCharacterCorpse(m_corpse_db_id)) {
-				Save();
-				m_player_corpse_depop = true;
-				m_corpse_db_id        = 0;
-				LogCorpses("Tagged [{}] player corpse has buried", GetName());
-			}
-			else {
-				LogError("Unable to bury [{}] player corpse", GetName());
-				return true;
-			}
+		if (bury) {
+			Save();
 		}
+		m_player_corpse_depop = true;
+		m_corpse_db_id        = 0;
 		m_corpse_decay_timer.Disable();
 		return false;
 	}
@@ -1776,12 +1775,20 @@ void Corpse::EndLoot(Client *c, const EQApplicationPacket *app)
 	safe_delete(outapp);
 
 	m_being_looted_by_entity_id = 0xFFFFFFFF;
-	if (IsEmpty()) {
-		Delete();
-	}
-	else {
+	if (!IsEmpty()) {
 		Save();
+		return;
 	}
+	if (IsPlayerCorpse() && m_corpse_db_id) {
+		// A GM inspecting someone else's corpse cannot see an offer pending
+		// in a different zone. Leave deletion to the owner or normal decay.
+		const bool owner = c->CharacterID() == m_character_id;
+		if (owner ? c->DeferLootedCorpseDeletion(*this) : (c->GetGM() || GetRezExp() > 0)) {
+			Save();
+			return;
+		}
+	}
+	Delete();
 }
 
 void Corpse::FillSpawnStruct(NewSpawn_Struct *ns, Mob *ForWho)
@@ -2176,21 +2183,20 @@ bool Corpse::MoveForSupport(uint32 destination, uint16 instance, const glm::vec4
 		if (world_spawn) {
 			SendWorldSpawnPlayerCorpseInZone(destination);
 		}
-		m_corpse_db_id = 0;
-		m_player_corpse_depop = true;
+		RetireAfterMove();
 	}
 	return true;
 }
 
 bool Corpse::MovePlayerCorpseToGraveyard()
 {
-	if (IsPlayerCorpse() && zone && zone->HasGraveyard()) {
-		Save();
-
+	if (IsPlayerCorpse() && zone && zone->HasGraveyard() && Save()) {
 		glm::vec4 graveyard_point = zone->GetGraveyardPoint();
 
 		uint16_t instance_id = (zone->GetZoneID() == zone->graveyard_zoneid()) ? zone->GetInstanceID() : 0;
-		database.SendCharacterCorpseToGraveyard(m_corpse_db_id, zone->graveyard_zoneid(), instance_id, graveyard_point);
+		if (!database.SendCharacterCorpseToGraveyard(m_corpse_db_id, zone->graveyard_zoneid(), instance_id, graveyard_point)) {
+			return false;
+		}
 		SendWorldSpawnPlayerCorpseInZone(zone->graveyard_zoneid());
 
 		m_corpse_db_id        = 0;
@@ -2211,10 +2217,10 @@ bool Corpse::MovePlayerCorpseToGraveyard()
 
 bool Corpse::MovePlayerCorpseToNonInstance()
 {
-	if (IsPlayerCorpse() && zone && zone->GetInstanceID() != 0) {
-		Save();
-
-		database.SendCharacterCorpseToNonInstance(m_corpse_db_id);
+	if (IsPlayerCorpse() && zone && zone->GetInstanceID() != 0 && Save()) {
+		if (!database.SendCharacterCorpseToNonInstance(m_corpse_db_id)) {
+			return false;
+		}
 		SendWorldSpawnPlayerCorpseInZone(zone->GetZoneID());
 
 		m_corpse_db_id        = 0;
@@ -2333,7 +2339,7 @@ void Corpse::CastRezz(uint16 spell_id, Mob *caster)
 		return;
 	}
 
-	m_rezzed_experience    = e.exp;
+	m_rezzed_experience    = e.is_rezzed ? 0 : e.exp;
 	m_gm_rezzed_experience = e.gm_exp;
 	m_is_rezzable          = e.rezzable;
 	IsRezzed(e.is_rezzed);
@@ -2351,18 +2357,11 @@ void Corpse::CastRezz(uint16 spell_id, Mob *caster)
 		}
 	}
 
-	// Corpse has been rezzed, but timer is still active. Players can corpse gate, GMs can rez for XP. (uses is_rezzed)
-	if (IsRezzed()) {
-		auto c = caster && caster->IsClient() ? caster->CastToClient() : nullptr;
-		if (c) {
-			m_rezzed_experience = 0;
-			if (c->GetGM()) {
-				m_rezzed_experience    = m_gm_rezzed_experience;
-				m_gm_rezzed_experience = 0;
-
-				c->Message(Chat::White, "Your GM flag allows you to resurrect this corpse and return experience.");
-			}
-		}
+	// Keep the GM reserve out of ordinary corpse XP, including saves while an offer is pending.
+	const bool gm_exp = IsRezzed() && caster && caster->IsClient() && caster->CastToClient()->GetGM();
+	const auto offered_exp = gm_exp ? m_gm_rezzed_experience : m_rezzed_experience;
+	if (gm_exp) {
+		caster->Message(Chat::White, "Your GM flag allows you to resurrect this corpse and return experience.");
 	}
 
 	auto outapp = new EQApplicationPacket(OP_RezzRequest, sizeof(Resurrect_Struct));
@@ -2383,7 +2382,7 @@ void Corpse::CastRezz(uint16 spell_id, Mob *caster)
 	r->unknown088  = 0;
 
 	// We send this to world, because it needs to go to the player who may not be in this zone.
-	worldserver.RezzPlayer(outapp, m_rezzed_experience, m_corpse_db_id, OP_RezzRequest);
+	worldserver.RezzPlayer(outapp, offered_exp, m_corpse_db_id, OP_RezzRequest, gm_exp);
 	safe_delete(outapp);
 }
 
