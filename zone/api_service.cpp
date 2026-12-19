@@ -934,7 +934,7 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 					const auto &p = npc->GetPosition();
 					emit(id, npc->GetOwnerID() ? Spire::Kind::Pet : Spire::Kind::NPC, p.x, p.y, p.z, p.w,
 						npc->GetName(), npc->GetNPCTypeID(), npc->GetSpawnPointID(),
-						{npc->GetModel(), npc->GetGender(), npc->GetTexture(), npc->GetSize(), npc->GetZOffset()});
+						{npc->GetModel(), npc->GetGender(), npc->GetTexture(), npc->GetSize(), npc->GetZOffset(), npc->GetLevel()});
 				}
 			}
 		});

@@ -18,6 +18,7 @@ struct Appearance {
 	uint16_t model;
 	uint8_t gender, texture;
 	float size, z_offset;
+	uint8_t level = 0;
 	bool operator==(const Appearance &) const = default;
 };
 
@@ -103,9 +104,9 @@ public:
 				return;
 			}
 			p = {kind, x, y, z, heading, name, npc_type_id, spawn_id, sequence, appearance};
-			fmt::format_to(std::back_inserter(rows), "[{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
+			fmt::format_to(std::back_inserter(rows), "[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
 				id, static_cast<int>(kind), x, y, z, heading, Json::valueToQuotedString(name), npc_type_id, spawn_id,
-				appearance.model, appearance.gender, appearance.texture, appearance.size, appearance.z_offset);
+				appearance.model, appearance.gender, appearance.texture, appearance.size, appearance.z_offset, appearance.level);
 		});
 
 		rows += ']';

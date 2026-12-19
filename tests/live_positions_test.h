@@ -10,6 +10,7 @@ public:
 		TEST_ADD(LivePositionsTest::GatesVisitsAndResynchronizes);
 		TEST_ADD(LivePositionsTest::TracksMovementReuseAndRemoval);
 		TEST_ADD(LivePositionsTest::RecycledZoneRequiresSnapshot);
+		TEST_ADD(LivePositionsTest::StationaryNpcLevelChange);
 	}
 
 private:
@@ -56,6 +57,23 @@ private:
 			since = frame["seq"].asUInt();
 			now += 200ms;
 		}
+	}
+
+	void StationaryNpcLevelChange() {
+		using namespace std::chrono_literals;
+		Spire::Positions positions;
+		auto now = Clock::now();
+		Spire::Appearance guard{44, 2, 1, 5, 3, 10};
+		auto visit = [&](auto emit) {
+			emit(2, Spire::Kind::NPC, 4, 5, 6, 0, "Guard", 10, 11, guard);
+		};
+		auto start = positions.Sample(true, {4, 0, 0}, 0, now, visit);
+		TEST_ASSERT(Changes(start)[0][14].asUInt() == 10);
+		guard.level = 25;
+		auto changed = positions.Sample(true, {4, 0, 0}, 1, now + 200ms, visit);
+		TEST_ASSERT(!changed["full"].asBool() && Changes(changed)[0][14].asUInt() == 25);
+		auto still = positions.Sample(true, {4, 0, 0}, 2, now + 400ms, visit);
+		TEST_ASSERT(Changes(still).empty());
 	}
 
 	void TracksMovementReuseAndRemoval() {
