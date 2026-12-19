@@ -83,6 +83,11 @@ int EQ::Net::WebsocketServerConnection::RemotePort() const
 	return _impl->connection->RemotePort();
 }
 
+const std::string &EQ::Net::WebsocketServerConnection::GetRequestHeader(const std::string &name) const
+{
+	return _impl->ws_connection->get_request_header(name);
+}
+
 std::shared_ptr<EQ::Net::websocket_connection> EQ::Net::WebsocketServerConnection::GetWebsocketConnection()
 {
 	return _impl->ws_connection;

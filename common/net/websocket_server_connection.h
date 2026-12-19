@@ -31,6 +31,7 @@ namespace EQ
 			int GetStatus() const;
 			std::string RemoteIP() const;
 			int RemotePort() const;
+			const std::string &GetRequestHeader(const std::string &name) const;
 		private:
 			std::shared_ptr<websocket_connection> GetWebsocketConnection();
 			std::shared_ptr<TCPConnection> GetTCPConnection();

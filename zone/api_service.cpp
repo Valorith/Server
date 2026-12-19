@@ -913,7 +913,12 @@ static bool IsLocalSupportRequest(EQ::Net::WebsocketServerConnection *connection
 // complete source for reads and mutations, including instance version.
 static bool IsLiveSource(EQ::Net::WebsocketServerConnection *connection, const Json::Value &params)
 {
+	// A web page can reach a loopback listener. Require an explicit
+	// server-side handshake header in addition to the support identity.
 	return IsLocalSupportRequest(connection) && zone->IsLoaded() && params.isObject() &&
+		connection->GetRequestHeader("X-Spire-Live") == "1" &&
+		connection->GetRequestHeader("Sec-Fetch-Site").empty() &&
+		connection->GetRequestHeader("Sec-Fetch-Mode").empty() &&
 		params["zone"].isUInt() && params["zone"].asUInt() == zone->GetZoneID() &&
 		params["instance"].isUInt() && params["instance"].asUInt() == zone->GetInstanceID() &&
 		params["version"].isUInt() && params["version"].asUInt() == zone->GetInstanceVersion();

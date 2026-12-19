@@ -5,9 +5,15 @@
 | Zone rule | Effect |
 | --- | --- |
 | `Zone:EnableSpireLivePositions` | Allows observation of visible players, NPCs, pets and corpses. Turning it off stops both viewing and actions. |
-| `Zone:EnableSpireLiveActions` | Allows local Spire to act on eligible targets while observation is enabled. Leave this off for a read-only view. |
+| `Zone:EnableSpireLiveActions` | Allows Spire to act on eligible targets while observation is enabled. Leave this off for a read-only view. |
 
-Both methods require the existing zone WebSocket API’s loopback support identity and access level 200. The loaded zone ID, instance, version and runtime rules are checked on every request. Keep the console and zone API restricted to trusted local processes. Spire checks its own connection, permissions and saved rules before contacting the server.
+Both methods require the zone WebSocket API’s loopback support identity, access level 200 and the `X-Spire-Live: 1` header on the WebSocket upgrade. Browser fetch metadata (`Sec-Fetch-Site` or `Sec-Fetch-Mode`) disqualifies the connection. This distinguishes the Spire backend from browser scripts. The header is public. Keep the console and zone API restricted to trusted processes. The zone checks its ID, instance, version and runtime rules on each request. Spire checks the active database, grants and saved rules before opening a feed or issuing commands.
+
+## Hosting
+
+Upgrade Spire and Server together. Serve the editor over HTTPS. On hosted Spire, pin `SPIRE_LIVE_CONNECTION_ID` to the operator-managed database connection for this World and set `SPIRE_LIVE_WORLD_PORT` to its console port (default 9000). Grant view and GM access separately. The browser only contacts Spire.
+
+When Spire and EQEmu share a host, Spire connects to loopback directly. When they run on separate hosts, configure `SPIRE_LIVE_SOCKS5_PORT` on Spire for a private SSH dynamic forward to the game host. Restrict the forwarding account to the World console and zone API ports on game-host loopback. Isolate the local forward from untrusted processes. All zones must be reachable on that same game host. Keep the console and WebSocket ports off public networks. See `docs/development/sage-scene-tools.md` in the matching Spire release for deployment details.
 
 ## Position feed
 
