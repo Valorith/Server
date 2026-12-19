@@ -20,6 +20,7 @@ set(tests_headers
 	fixed_memory_variable_test.h
 	hextoi_32_64_test.h
 	ipc_mutex_test.h
+	live_positions_test.h
 	memory_mapped_file_test.h
 	reward_selection_test.h
 	string_util_test.h

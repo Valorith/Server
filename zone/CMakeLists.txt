@@ -190,6 +190,7 @@ set(zone_headers
     lua_spell.h
     lua_stat_bonuses.h
     lua_zone.h
+    live_positions.h
     map.h
     masterentity.h
     merc.h

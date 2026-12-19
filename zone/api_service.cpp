@@ -27,6 +27,7 @@
 #include "zone/corpse.h"
 #include "zone/doors.h"
 #include "zone/entity.h"
+#include "zone/live_positions.h"
 #include "zone/object.h"
 #include "zone/task_manager.h"
 #include "zone/zone.h"
@@ -904,6 +905,38 @@ static bool IsLocalSupportRequest(EQ::Net::WebsocketServerConnection *connection
 	return zone && connection->GetAccountID() == 0 && (address == "127.0.0.1" || address == "::ffff:127.0.0.1");
 }
 
+// Reuse the same local-only trust boundary as the player support API.
+// Validate the loaded instance on every sample. A sleeping zone can be
+// recycled on the same socket without the connection going away.
+static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+{
+	if (!IsLocalSupportRequest(connection) || !params.isObject() ||
+		!params["zone"].isUInt() || params["zone"].asUInt() != zone->GetZoneID() ||
+		!params["instance"].isUInt() || params["instance"].asUInt() != zone->GetInstanceID() ||
+		!params["version"].isUInt() || params["version"].asUInt() != zone->GetInstanceVersion() ||
+		!params["since"].isUInt()) {
+		throw EQ::Net::WebsocketException("Live zone unavailable");
+	}
+
+	static Spire::Positions positions;
+	return positions.Sample(RuleB(Zone, EnableSpireLivePositions), params["since"].asUInt(),
+		std::chrono::steady_clock::now(), [](auto emit) {
+			for (const auto &[id, client] : entity_list.GetClientList()) {
+				if (client && client->Connected() && !client->GetHideMe()) {
+					const auto &p = client->GetPosition();
+					emit(id, Spire::Kind::Player, p.x, p.y, p.z, p.w, client->GetName(), 0, 0);
+				}
+			}
+			for (const auto &[id, npc] : entity_list.GetNPCList()) {
+				if (npc && !npc->GetDepop()) {
+					const auto &p = npc->GetPosition();
+					emit(id, npc->GetOwnerID() ? Spire::Kind::Pet : Spire::Kind::NPC, p.x, p.y, p.z, p.w,
+						npc->GetName(), npc->GetNPCTypeID(), npc->GetSpawnPointID());
+				}
+			}
+		});
+}
+
 static Client *GetSupportClient(const Json::Value &params)
 {
 	if (!params["character_id"].isUInt() || !params["account_id"].isUInt()) {
@@ -1378,6 +1411,7 @@ void RegisterApiService(std::unique_ptr<EQ::Net::WebsocketServer> &server)
 	server->SetMethodHandler("get_door_list_detail", &ApiGetDoorListDetail, 50);
 	server->SetMethodHandler("get_corpse_list_detail", &ApiGetCorpseListDetail, 50);
 	server->SetMethodHandler("move_support_target", &ApiMoveSupportTarget, 200);
+	server->SetMethodHandler("get_live_positions", &ApiGetLivePositions, 200);
 	server->SetMethodHandler("get_support_location", &ApiGetSupportLocation, 200);
 	server->SetMethodHandler("finish_support_corpse_move", &ApiFinishSupportCorpseMove, 200);
 	server->SetMethodHandler("restore_support_corpse_exp", &ApiRestoreSupportCorpseExp, 200);
