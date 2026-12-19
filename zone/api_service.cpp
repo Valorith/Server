@@ -910,7 +910,7 @@ static bool IsLocalSupportRequest(EQ::Net::WebsocketServerConnection *connection
 // recycled on the same socket without the connection going away.
 static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (!IsLocalSupportRequest(connection) || !params.isObject() ||
+	if (!IsLocalSupportRequest(connection) || !zone->IsLoaded() || !params.isObject() ||
 		!params["zone"].isUInt() || params["zone"].asUInt() != zone->GetZoneID() ||
 		!params["instance"].isUInt() || params["instance"].asUInt() != zone->GetInstanceID() ||
 		!params["version"].isUInt() || params["version"].asUInt() != zone->GetInstanceVersion() ||
@@ -919,7 +919,8 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 	}
 
 	static Spire::Positions positions;
-	return positions.Sample(RuleB(Zone, EnableSpireLivePositions), params["since"].asUInt(),
+	return positions.Sample(RuleB(Zone, EnableSpireLivePositions),
+		{zone->GetZoneID(), zone->GetInstanceID(), zone->GetInstanceVersion()}, params["since"].asUInt(),
 		std::chrono::steady_clock::now(), [](auto emit) {
 			for (const auto &[id, client] : entity_list.GetClientList()) {
 				if (client && client->Connected() && !client->GetHideMe()) {

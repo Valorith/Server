@@ -3,16 +3,20 @@
 #include "common/json/json.h"
 #include "fmt/format.h"
 
-#include <iterator>
-
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 
 namespace Spire {
 enum class Kind { Player, NPC, Pet };
+
+struct Source {
+	uint32_t zone, instance, version;
+	bool operator==(const Source &) const = default;
+};
 
 // Only called by the zone API on its event loop. No entity pointers, tick
 // hooks, timers, or per-viewer copies. Spire shares one cursor per instance.
@@ -25,12 +29,13 @@ class Positions {
 		uint32_t npc_type_id, spawn_id, seen;
 	};
 	std::unordered_map<uint16_t, Point> points;
+	Source baseline{};
 	Clock::time_point next_sample{};
 	uint32_t sequence = 0;
 
 public:
 	template<typename Visit>
-	Json::Value Sample(bool enabled, uint32_t since, Clock::time_point now, Visit visit)
+	Json::Value Sample(bool enabled, Source source, uint32_t since, Clock::time_point now, Visit visit)
 	{
 		Json::Value result;
 		if (!enabled) {
@@ -44,7 +49,10 @@ public:
 		}
 		next_sample = now + std::chrono::milliseconds(180);
 
-		const bool full = !since || since != sequence || sequence == UINT32_MAX;
+		// A recycled process keeps its socket and rate limit. Never let a
+		// matching cursor carry a baseline into another zone or instance.
+		const bool full = source != baseline || !since || since != sequence || sequence == UINT32_MAX;
+		baseline = source;
 		if (++sequence == 0) {
 			sequence = 1;
 		}

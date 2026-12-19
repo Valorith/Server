@@ -5,7 +5,7 @@
 An authorized local Spire session can call `get_live_positions` on the zone WebSocket. Each request specifies the numeric `zone`, `version`, `instance` and `since` values. Spire opens a single connection per watched instance and requests the next frame after the previous one completes.
 
 - The handler requires the local support API's loopback identity, a loaded matching instance and its current rule. Hidden players are omitted.
-- Pass zero for `since` on connect and the last successful `seq` thereafter. A missing baseline or sequence mismatch produces a full snapshot. A full snapshot replaces all earlier state.
+- Pass zero for `since` on connect and the last successful `seq` thereafter. A missing baseline, sequence mismatch or change of zone, instance or version produces a full snapshot. A full snapshot replaces all earlier state.
 - An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string holds a compact JSON array of arrays in the order `[entity ID, kind, x, y, z, heading, name, NPC type ID, spawn2 ID]`. Kinds 0, 1 and 2 indicate players, NPCs and owned NPCs. Zero denotes an absent NPC or spawn ID. `removed` lists runtime IDs to discard.
 - A `busy` reply leaves the cursor unchanged. Wait until the next sampling interval. Stop on `disabled`, a zone error or disconnection.
 
