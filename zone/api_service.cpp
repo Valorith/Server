@@ -21,6 +21,7 @@
 #include "api_service.h"
 
 #include "common/eqemu_logsys.h"
+#include "common/mysql_stmt.h"
 #include "common/net/websocket_server.h"
 #include "common/zone_store.h"
 #include "zone/client.h"
@@ -30,6 +31,7 @@
 #include "zone/live_positions.h"
 #include "zone/object.h"
 #include "zone/task_manager.h"
+#include "zone/worldserver.h"
 #include "zone/zone.h"
 #include "zone/zonedb.h"
 
@@ -38,6 +40,7 @@
 #include <memory>
 
 extern Zone *zone;
+extern WorldServer worldserver;
 
 /**
  * @param connection
@@ -905,38 +908,129 @@ static bool IsLocalSupportRequest(EQ::Net::WebsocketServerConnection *connection
 	return zone && connection->GetAccountID() == 0 && (address == "127.0.0.1" || address == "::ffff:127.0.0.1");
 }
 
-// Reuse the same local-only trust boundary as the player support API.
-// Validate the loaded instance on every sample. A sleeping zone can be
-// recycled on the same socket without the connection going away.
+// The console may keep a socket across zone shutdown and reuse. Match the
+// complete source for reads and mutations, including instance version.
+static bool IsLiveSource(EQ::Net::WebsocketServerConnection *connection, const Json::Value &params)
+{
+	return IsLocalSupportRequest(connection) && zone->IsLoaded() && params.isObject() &&
+		params["zone"].isUInt() && params["zone"].asUInt() == zone->GetZoneID() &&
+		params["instance"].isUInt() && params["instance"].asUInt() == zone->GetInstanceID() &&
+		params["version"].isUInt() && params["version"].asUInt() == zone->GetInstanceVersion();
+}
+
+static Spire::Source LiveSource()
+{
+	return {zone->GetZoneID(), zone->GetInstanceID(), zone->GetInstanceVersion()};
+}
+
+static Spire::Positions &LivePositions()
+{
+	static Spire::Positions positions;
+	return positions;
+}
+
+// A target is resolved for this request only. Death can transfer the same
+// entity ID to a corpse before the dead actor is removed from its list.
+struct LiveTarget {
+	Mob *mob = nullptr;
+	Spire::Kind kind{};
+	const char *name = nullptr;
+	uint32_t npc_type = 0, spawn = 0, actions = 0;
+
+	Spire::Identity Key() const
+	{
+		Spire::Identity key{reinterpret_cast<uintptr_t>(mob), mob->GetSpawnTimeStamp(), npc_type, spawn};
+		if (kind == Spire::Kind::Player) {
+			key.subject = mob->CastToClient()->CharacterID();
+			key.owner = mob->CastToClient()->AccountID();
+		} else if (kind == Spire::Kind::PlayerCorpse) {
+			key.subject = mob->CastToCorpse()->GetCorpseDBID();
+			key.owner = mob->CastToCorpse()->GetCharID();
+		} else if (kind == Spire::Kind::Pet) {
+			key.owner = mob->GetOwnerID();
+		}
+		return key;
+	}
+};
+
+static LiveTarget DescribeLive(Client *c, bool manage)
+{
+	if (!c || !c->Connected() || c->GetHideMe() || c->IsDead() || c->IsZoning()) {
+		return {};
+	}
+	LiveTarget target{c, Spire::Kind::Player, c->GetName()};
+	if (manage && c->CharacterID() && c->AccountID() && !c->Admin() && !c->GetGM()) {
+		target.actions = Spire::Move | Spire::Heal | Spire::Kill | Spire::Kick | Spire::Ban | Spire::Summon;
+	}
+	return target;
+}
+
+static LiveTarget DescribeLive(NPC *n, bool manage)
+{
+	if (!n || n->GetDepop() || n->IsZoneController()) {
+		return {};
+	}
+	const auto pet = n->GetOwnerID() != 0;
+	LiveTarget target{n, pet ? Spire::Kind::Pet : Spire::Kind::NPC, n->GetName(), n->GetNPCTypeID(), n->GetSpawnPointID()};
+	if (manage) {
+		target.actions = Spire::Move | Spire::Heal;
+		if (!pet) {
+			target.actions |= Spire::Kill | Spire::Depop;
+		}
+	}
+	return target;
+}
+
+static LiveTarget DescribeLive(Corpse *corpse, bool manage)
+{
+	if (!corpse || corpse->IsDepopping()) {
+		return {};
+	}
+	const auto player = corpse->IsPlayerCorpse();
+	LiveTarget target{corpse, player ? Spire::Kind::PlayerCorpse : Spire::Kind::NPCCorpse,
+		corpse->GetOwnerName(), corpse->GetNPCTypeID()};
+	if (!manage || corpse->IsBeingLooted()) {
+		return target;
+	}
+	if (!player) {
+		target.actions = Spire::Move | Spire::Remove;
+	} else if (corpse->GetCorpseDBID() && corpse->GetCharID()) {
+		// Looking up the owner scans all clients. Do that only on an
+		// explicit recovery request, never for each corpse on every frame.
+		target.actions = Spire::Move | Spire::Summon;
+		if (!corpse->IsRezzed() && corpse->GetRezExp() > 0) {
+			target.actions |= Spire::Restore;
+		}
+	}
+	return target;
+}
+
 static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (!IsLocalSupportRequest(connection) || !zone->IsLoaded() || !params.isObject() ||
-		!params["zone"].isUInt() || params["zone"].asUInt() != zone->GetZoneID() ||
-		!params["instance"].isUInt() || params["instance"].asUInt() != zone->GetInstanceID() ||
-		!params["version"].isUInt() || params["version"].asUInt() != zone->GetInstanceVersion() ||
-		!params["since"].isUInt()) {
+	if (!IsLiveSource(connection, params) || !params["since"].isUInt()) {
 		throw EQ::Net::WebsocketException("Live zone unavailable");
 	}
 
-	static Spire::Positions positions;
-	return positions.Sample(RuleB(Zone, EnableSpireLivePositions),
-		{zone->GetZoneID(), zone->GetInstanceID(), zone->GetInstanceVersion()}, params["since"].asUInt(),
-		std::chrono::steady_clock::now(), [](auto emit) {
-			for (const auto &[id, client] : entity_list.GetClientList()) {
-				if (client && client->Connected() && !client->GetHideMe()) {
-					const auto &p = client->GetPosition();
-					emit(id, Spire::Kind::Player, p.x, p.y, p.z, p.w, client->GetName(), 0, 0,
-						{client->GetModel(), client->GetGender(), 0, client->GetSize(), client->GetZOffset()});
+	return LivePositions().Sample(RuleB(Zone, EnableSpireLivePositions), LiveSource(),
+		params["since"].asUInt(), std::chrono::steady_clock::now(), [](auto emit) {
+			const bool manage = RuleB(Zone, EnableSpireLiveActions);
+			auto visit = [&](const auto &list) {
+				for (const auto &[id, entity] : list) {
+					const auto target = DescribeLive(entity, manage);
+					auto *mob = target.mob;
+					if (!mob || id != mob->GetID()) {
+						continue;
+					}
+					const auto &p = mob->GetPosition();
+					const uint8_t texture = target.kind == Spire::Kind::Player ? 0 : mob->GetTexture();
+					emit(id, target.kind, p.x, p.y, p.z, p.w, target.name, target.npc_type, target.spawn,
+						{mob->GetModel(), mob->GetGender(), texture, mob->GetSize(), mob->GetZOffset(), mob->GetLevel()},
+						target.Key(), target.actions);
 				}
-			}
-			for (const auto &[id, npc] : entity_list.GetNPCList()) {
-				if (npc && !npc->GetDepop() && !npc->IsZoneController()) {
-					const auto &p = npc->GetPosition();
-					emit(id, npc->GetOwnerID() ? Spire::Kind::Pet : Spire::Kind::NPC, p.x, p.y, p.z, p.w,
-						npc->GetName(), npc->GetNPCTypeID(), npc->GetSpawnPointID(),
-						{npc->GetModel(), npc->GetGender(), npc->GetTexture(), npc->GetSize(), npc->GetZOffset(), npc->GetLevel()});
-				}
-			}
+			};
+			visit(entity_list.GetClientList());
+			visit(entity_list.GetNPCList());
+			visit(entity_list.GetCorpseList());
 		});
 }
 
@@ -1222,6 +1316,156 @@ static Json::Value ApiRestoreSupportCorpseExp(EQ::Net::WebsocketServerConnection
 	return response;
 }
 
+static LiveTarget FindLiveTarget(Spire::Kind kind, uint16_t id)
+{
+	switch (kind) {
+		case Spire::Kind::Player: return DescribeLive(entity_list.GetClientByID(id), true);
+		case Spire::Kind::NPC:
+		case Spire::Kind::Pet: return DescribeLive(entity_list.GetNPCByID(id), true);
+		case Spire::Kind::PlayerCorpse:
+		case Spire::Kind::NPCCorpse: return DescribeLive(entity_list.GetCorpseByID(id), true);
+	}
+	return {};
+}
+
+static const char *BanLivePlayer(Client *client, const std::string &reason)
+{
+	// Match Player Operations' permanent ban. Check ownership and staff
+	// status atomically, including changes since this client logged in.
+	const auto account = client->AccountID();
+	try {
+		auto ban = database.Prepare(
+			"UPDATE account a JOIN character_data c ON c.account_id = a.id "
+			"SET a.status = -2, a.ban_reason = ?, a.suspend_reason = '', a.suspendeduntil = '9999-12-31 23:59:59' "
+			"WHERE a.id = ? AND c.id = ? AND c.deleted_at IS NULL AND a.status = 0 "
+			"AND (a.suspendeduntil IS NULL OR a.suspendeduntil <= NOW())"
+		);
+		if (ban.Execute({std::string_view(reason), account, client->CharacterID()}).RowsAffected() != 1) {
+			return "protected";
+		}
+	} catch (const std::exception &) {
+		return "failed";
+	}
+	ServerPacket packet(ServerOP_FlagUpdate, sizeof(ServerFlagUpdate_Struct));
+	auto *flag = reinterpret_cast<ServerFlagUpdate_Struct *>(packet.pBuffer);
+	flag->account_id = account;
+	flag->admin = -2;
+	worldserver.SendPacket(&packet);
+	client->WorldKick();
+	return "ok";
+}
+
+static const char *MoveLiveTarget(const LiveTarget &target, const Json::Value &point)
+{
+	if (!point.isObject()) {
+		return "invalid";
+	}
+	for (const auto *axis : {"x", "y", "z"}) {
+		if (!point[axis].isNumeric() || !std::isfinite(point[axis].asDouble()) || std::abs(point[axis].asDouble()) > 100000) {
+			return "invalid";
+		}
+	}
+	auto *mob = target.mob;
+	const glm::vec4 p(point["x"].asFloat(), point["y"].asFloat(), point["z"].asFloat(), mob->GetHeading());
+	if (target.kind == Spire::Kind::Player) {
+		mob->CastToClient()->MovePC(zone->GetZoneID(), zone->GetInstanceID(), p.x, p.y, p.z, p.w, 2, GMSummon);
+	} else if (target.kind == Spire::Kind::PlayerCorpse) {
+		if (!mob->CastToCorpse()->MoveForSupport(zone->GetZoneID(), zone->GetInstanceID(), p, false)) {
+			return "failed";
+		}
+	} else {
+		if (mob->IsNPC()) {
+			mob->StopNavigation();
+		}
+		mob->GMMove(p, true);
+	}
+	return "ok";
+}
+
+static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+{
+	Json::Value response;
+	auto result = [&](const char *status) {
+		response["status"] = status;
+		return response;
+	};
+	if (!IsLiveSource(connection, params) || !RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
+		return result("disabled");
+	}
+	if (!HasSupportIds(params, {"id", "token"}) || params["id"].asUInt() > UINT16_MAX ||
+		!params["kind"].isUInt() || params["kind"].asUInt() > static_cast<uint32_t>(Spire::Kind::PlayerCorpse) ||
+		!params["action"].isString() || !params["name"].isString()) {
+		return result("invalid");
+	}
+
+	const auto action = Spire::ParseAction(params["action"].asString());
+	const auto kind = static_cast<Spire::Kind>(params["kind"].asUInt());
+	const auto id = static_cast<uint16_t>(params["id"].asUInt());
+	const auto target = FindLiveTarget(kind, id);
+	auto *mob = target.mob;
+	if (!action || !mob || mob->GetID() != id || kind != target.kind || params["name"].asString() != target.name ||
+		!LivePositions().CanAct(LiveSource(), id, kind, target.Key(), params["token"].asUInt(), action, std::chrono::steady_clock::now())) {
+		return result("stale");
+	}
+	if (mob->IsCorpse() && mob->CastToCorpse()->IsBeingLooted()) {
+		return result("busy");
+	}
+	if (!(target.actions & action)) {
+		return result("protected");
+	}
+
+	switch (action) {
+		case Spire::Move:
+			return result(MoveLiveTarget(target, params["position"]));
+		case Spire::Heal:
+			mob->RestoreHealth();
+			return result("ok");
+		case Spire::Kill:
+			// The same path as #kill. A quest can prevent death.
+			return result(mob->Death(mob, 0, SPELL_UNKNOWN, EQ::skills::SkillHandtoHand) ? "ok" : "prevented");
+		case Spire::Depop:
+			mob->CastToNPC()->Depop(true);
+			return result("ok");
+		case Spire::Kick:
+			mob->CastToClient()->Kick("GM kick from Spire");
+			return result("ok");
+		case Spire::Ban:
+			if (!IsSupportText(params["reason"], 200) || params["reason"].asString().find_first_not_of(' ') == std::string::npos) {
+				return result("invalid");
+			}
+			return result(BanLivePlayer(mob->CastToClient(), params["reason"].asString()));
+		case Spire::Remove:
+			mob->CastToCorpse()->DepopNPCCorpse();
+			return result("ok");
+		case Spire::Summon:
+			// The client list supplies the confirmed ground point at the
+			// editor camera. Use the same GMSummon path as #summon.
+			if (kind == Spire::Kind::Player) {
+				return result(MoveLiveTarget(target, params["position"]));
+			}
+			[[fallthrough]];
+		case Spire::Restore: {
+			if (kind != Spire::Kind::PlayerCorpse) {
+				return result("invalid");
+			}
+			auto *corpse = mob->CastToCorpse();
+			auto *owner = entity_list.GetClientByCharID(corpse->GetCharID());
+			if (!DescribeLive(owner, true).actions) {
+				return result("offline");
+			}
+			if (action == Spire::Summon) {
+				return result(corpse->MoveForSupport(zone->GetZoneID(), zone->GetInstanceID(), owner->GetPosition(), false) ? "ok" : "failed");
+			}
+			Json::Value claim;
+			claim["corpse_id"] = corpse->GetCorpseDBID();
+			claim["character_id"] = owner->CharacterID();
+			claim["account_id"] = owner->AccountID();
+			return ApiRestoreSupportCorpseExp(connection, claim);
+		}
+	}
+	return result("invalid");
+}
+
 static Json::Value ApiRemoveSupportLockout(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
 	Json::Value response;
@@ -1415,6 +1659,7 @@ void RegisterApiService(std::unique_ptr<EQ::Net::WebsocketServer> &server)
 	server->SetMethodHandler("get_corpse_list_detail", &ApiGetCorpseListDetail, 50);
 	server->SetMethodHandler("move_support_target", &ApiMoveSupportTarget, 200);
 	server->SetMethodHandler("get_live_positions", &ApiGetLivePositions, 200);
+	server->SetMethodHandler("live_action", &ApiLiveAction, 200);
 	server->SetMethodHandler("get_support_location", &ApiGetSupportLocation, 200);
 	server->SetMethodHandler("finish_support_corpse_move", &ApiFinishSupportCorpseMove, 200);
 	server->SetMethodHandler("restore_support_corpse_exp", &ApiRestoreSupportCorpseExp, 200);

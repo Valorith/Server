@@ -101,6 +101,7 @@ public:
 	bool IsCorpse() const { return true; }
 	bool IsPlayerCorpse() const { return m_is_player_corpse; }
 	bool IsNPCCorpse() const { return !m_is_player_corpse; }
+	bool IsDepopping() const { return m_player_corpse_depop; }
 	bool IsBecomeNPCCorpse() const { return m_become_npc; }
 	virtual void DepopNPCCorpse();
 	virtual void DepopPlayerCorpse();

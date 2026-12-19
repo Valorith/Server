@@ -8,10 +8,41 @@
 #include <cstdint>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace Spire {
-enum class Kind { Player, NPC, Pet };
+enum class Kind { Player, NPC, Pet, NPCCorpse, PlayerCorpse };
+
+// Sent once with the actor, then only when the available actions change.
+// The zone rechecks every condition when an action is requested.
+enum Action : uint32_t {
+	Move = 1, Heal = 2, Kill = 4, Depop = 8, Kick = 16, Ban = 32,
+	Summon = 64, Restore = 128, Remove = 256
+};
+
+inline uint32_t ParseAction(std::string_view name)
+{
+	if (name == "move") return Move;
+	if (name == "heal") return Heal;
+	if (name == "kill") return Kill;
+	if (name == "depop") return Depop;
+	if (name == "kick") return Kick;
+	if (name == "ban") return Ban;
+	if (name == "summon") return Summon;
+	if (name == "restore") return Restore;
+	if (name == "remove") return Remove;
+	return 0;
+}
+
+// Numeric only. Neither the object address nor character, account or saved
+// corpse IDs leave the zone. The wire token identifies this observation.
+struct Identity {
+	uintptr_t object;
+	int64_t spawned;
+	uint32_t subject, owner;
+	bool operator==(const Identity &) const = default;
+};
 
 // The model sent to game clients includes illusions and use_model overrides.
 struct Appearance {
@@ -37,13 +68,29 @@ class Positions {
 		std::string name;
 		uint32_t npc_type_id, spawn_id, seen;
 		Appearance appearance;
+		Identity identity;
+		uint32_t token, actions;
 	};
 	std::unordered_map<uint16_t, Point> points;
 	Source baseline{};
 	Clock::time_point next_sample{};
 	uint32_t sequence = 0;
+	uint32_t serial = static_cast<uint32_t>(Clock::now().time_since_epoch().count());
 
 public:
+	// No pointer from a previous tick is ever dereferenced. The caller
+	// resolves the live entity again and supplies its current identity.
+	bool CanAct(Source source, uint16_t id, Kind kind, Identity identity, uint32_t token,
+		uint32_t action, Clock::time_point now) const
+	{
+		if (source != baseline || !token || now > next_sample + std::chrono::seconds(2)) {
+			return false;
+		}
+		const auto it = points.find(id);
+		return it != points.end() && it->second.kind == kind && it->second.token == token &&
+			it->second.identity == identity && (it->second.actions & action) != 0;
+	}
+
 	template<typename Visit>
 	Json::Value Sample(bool enabled, Source source, uint32_t since, Clock::time_point now, Visit visit)
 	{
@@ -57,16 +104,17 @@ public:
 			result["status"] = "busy";
 			return result;
 		}
-		next_sample = now + std::chrono::milliseconds(180);
-
 		// A recycled process keeps its socket and rate limit. Never let a
 		// matching cursor carry a baseline into another zone or instance.
-		const bool full = source != baseline || !since || since != sequence || sequence == UINT32_MAX;
+		const bool reset = source != baseline || sequence == UINT32_MAX ||
+			now > next_sample + std::chrono::seconds(2);
+		next_sample = now + std::chrono::milliseconds(180);
+		const bool full = reset || !since || since != sequence;
 		baseline = source;
 		if (++sequence == 0) {
 			sequence = 1;
 		}
-		if (full) {
+		if (reset) {
 			points.clear();
 		}
 		result["status"] = "ok";
@@ -79,23 +127,25 @@ public:
 		auto &removed = result["removed"] = Json::Value(Json::arrayValue);
 
 		visit([&](uint16_t id, Kind kind, float x, float y, float z, float heading,
-			const char *name, uint32_t npc_type_id, uint32_t spawn_id, Appearance appearance) {
+			const char *name, uint32_t npc_type_id, uint32_t spawn_id, Appearance appearance,
+			Identity identity = {}, uint32_t actions = 0) {
 			if (!id || !name || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
 				!std::isfinite(heading) || !std::isfinite(appearance.size) || !std::isfinite(appearance.z_offset)) {
 				return;
 			}
 			auto [it, added] = points.try_emplace(id);
 			auto &p = it->second;
-			const bool same_actor = !added && p.kind == kind && p.npc_type_id == npc_type_id &&
-				p.spawn_id == spawn_id && p.appearance == appearance && p.name == name;
+			const bool same_actor = !added && p.kind == kind && p.identity == identity &&
+				p.npc_type_id == npc_type_id && p.spawn_id == spawn_id && p.name == name;
+			const bool motion_only = !full && same_actor && p.appearance == appearance && p.actions == actions;
 			p.seen = sequence;
-			if (same_actor && p.x == x && p.y == y && p.z == z && p.heading == heading) {
+			if (motion_only && p.x == x && p.y == y && p.z == z && p.heading == heading) {
 				return;
 			}
 			if (rows.size() > 1) {
 				rows += ',';
 			}
-			if (same_actor) {
+			if (motion_only) {
 				p.x = x;
 				p.y = y;
 				p.z = z;
@@ -103,17 +153,24 @@ public:
 				fmt::format_to(std::back_inserter(rows), "[{},{},{},{},{}]", id, x, y, z, heading);
 				return;
 			}
-			p = {kind, x, y, z, heading, name, npc_type_id, spawn_id, sequence, appearance};
-			fmt::format_to(std::back_inserter(rows), "[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
+			if (!same_actor && ++serial == 0) {
+				++serial;
+			}
+			const auto token = same_actor ? p.token : serial;
+			p = {kind, x, y, z, heading, name, npc_type_id, spawn_id, sequence, appearance, identity, token, actions};
+			fmt::format_to(std::back_inserter(rows), "[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
 				id, static_cast<int>(kind), x, y, z, heading, Json::valueToQuotedString(name), npc_type_id, spawn_id,
-				appearance.model, appearance.gender, appearance.texture, appearance.size, appearance.z_offset, appearance.level);
+				appearance.model, appearance.gender, appearance.texture, appearance.size, appearance.z_offset,
+				appearance.level, token, actions);
 		});
 
 		rows += ']';
 		result["rows"] = rows;
 		for (auto it = points.begin(); it != points.end();) {
 			if (it->second.seen != sequence) {
-				removed.append(it->first);
+				if (!full) {
+					removed.append(it->first);
+				}
 				it = points.erase(it);
 			} else {
 				++it;

@@ -1,12 +1,39 @@
-# Sage live positions
+# Sage Live
 
-`Zone:EnableSpireLivePositions` defaults to false. Enable it only for the rulesets that should be observable from local Spire. Persist the change and reload the affected zones' rules. The rule is registered through the normal rule synchronization process.
+[Spire’s 3D editor](https://github.com/Valorith/spire/pull/114) can watch a running zone and offer GM actions on selected targets. Both rules default to false. Persist each change on the intended ruleset, reload rules in the affected zones, and reopen the scene.
 
-An authorized local Spire session can call `get_live_positions` on the zone WebSocket. Each request specifies the numeric `zone`, `version`, `instance` and `since` values. Spire opens a single connection per watched instance and requests the next frame after the previous one completes.
+| Zone rule | Effect |
+| --- | --- |
+| `Zone:EnableSpireLivePositions` | Allows observation of visible players, NPCs, pets and corpses. Turning it off stops both viewing and actions. |
+| `Zone:EnableSpireLiveActions` | Allows local Spire to act on eligible targets while observation is enabled. Leave this off for a read-only view. |
 
-- The handler requires the local support API's loopback identity, a loaded matching instance and its current rule. Hidden players and the invisible zone controller are omitted.
-- Pass zero for `since` on connect and the last successful `seq` thereafter. A missing baseline, sequence mismatch or change of zone, instance or version produces a full snapshot. A full snapshot replaces all earlier state.
-- An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string holds a compact JSON array of arrays. First sightings, identity and appearance changes send `[entity ID, kind, x, y, z, heading, name, NPC type ID, spawn2 ID, model race, gender, skin texture, size, Z offset, level]`. NPCs include their current level for the editor's nameplate. The player level field is always zero. Model race honors illusions and model overrides. The editor subtracts the offset from server Z for feet placement. Movement alone sends `[entity ID, x, y, z, heading]` and retains the existing appearance. Kinds 0, 1 and 2 indicate players, NPCs and owned NPCs. Zero denotes an absent NPC or spawn ID. `removed` lists runtime IDs to discard.
-- A `busy` reply leaves the cursor unchanged. Wait until the next sampling interval. Stop on `disabled`, a zone error or disconnection.
+Both methods require the existing zone WebSocket API’s loopback support identity and access level 200. The loaded zone ID, instance, version and runtime rules are checked on every request. Keep the console and zone API restricted to trusted local processes. Spire checks its own connection, permissions and saved rules before contacting the server.
 
-The handler has no update-loop hook or background task. While watched it scans the client and NPC lists at most once every 180 ms per zone process. Only changed rows are encoded. The process retains one comparison snapshot of values without entity pointers. A new viewer can request a full snapshot at the next sample. No position data is persisted.
+## Position feed
+
+Spire shares one WebSocket per watched instance. It calls `get_live_positions` with numeric `zone`, `version`, `instance` and `since`. Use zero for `since` on connect, then the last successful `seq`. A new source, expired baseline or cursor mismatch produces a full snapshot. A full snapshot replaces earlier state. A `busy` reply leaves the cursor unchanged. Stop on `disabled`, a zone error or disconnection.
+
+An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string encodes a compact JSON array. The editor discards IDs in `removed`.
+
+- Each new entity or metadata change sends `[entity ID, kind, x, y, z, heading, name, NPC type ID, spawn2 ID, model race, gender, skin texture, size, Z offset, level, token, actions]`. Kinds 0–4 represent player, NPC, pet, NPC corpse and player corpse respectively. An absent NPC or spawn ID is zero. Model race includes illusions and model overrides. The editor subtracts the offset from server Z for foot placement.
+- Movement alone sends `[entity ID, x, y, z, heading]`. Equipment is omitted. Hidden, zoning or dead clients and the zone controller are excluded. Corpses are independent targets, even when they inherit the ID of an entity that just died.
+- The handler adds no gameplay update hook, timer, background worker or position writes. When watched, one comparison snapshot serves the zone process. Client, NPC and corpse lists are visited at most once every 180 ms across callers. No scan runs without a request.
+
+## GM actions
+
+`live_action` accepts the same source coordinates plus `id`, `kind`, `name`, `token` and `action`. The target must still match the sampled entity and allow that action. The token identifies one observed entity in this instance. It is not an authorization credential. The zone resolves the entity again for each command and never accepts account or character IDs from the browser.
+
+| Target | Actions and mask values |
+| --- | --- |
+| Regular player | `move` 1, `heal` 2, `kill` 4, `kick` 16, `ban` 32, `summon` 64 |
+| NPC | `move` 1, `heal` 2, `kill` 4, `depop` 8 |
+| Pet | `move` 1, `heal` 2 |
+| NPC corpse | `move` 1, `remove` 256 |
+| Saved player corpse | `move` 1, `summon` 64, `restore` 128 when XP remains |
+
+- `move` takes a finite `position` object with EQ `x`, `y` and `z` in the same instance. Moving an NPC leaves its spawn record unchanged. A saved corpse’s new location persists.
+- For a player, `summon` uses the confirmed ground position in the editor’s view and the game’s GM summon path. For a player corpse, `summon` uses the owner’s current position in the instance. **Go to player** only moves the editor camera.
+- `kill` follows normal death and quest rules. A kill need not leave a corpse. `depop` starts the normal respawn timer.
+- Staff and GM clients have no available actions. `ban` requires a nonblank `reason` of at most 200 bytes. It checks current account ownership and status before applying a permanent account ban and kicking the player.
+- Looting blocks corpse actions. `remove` destroys an NPC corpse and its remaining loot. Player corpses cannot be removed. Returning a corpse or restoring XP requires its eligible owner online in this instance. XP restoration reuses the support API’s single claim and pending resurrection checks.
+- Spire records an audit attempt before dispatch. If the connection drops before acknowledgement, check the target and audit log before trying again. Commands are never automatically replayed.

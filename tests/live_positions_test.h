@@ -11,6 +11,8 @@ public:
 		TEST_ADD(LivePositionsTest::TracksMovementReuseAndRemoval);
 		TEST_ADD(LivePositionsTest::RecycledZoneRequiresSnapshot);
 		TEST_ADD(LivePositionsTest::StationaryNpcLevelChange);
+		TEST_ADD(LivePositionsTest::RechecksLiveTarget);
+		TEST_ADD(LivePositionsTest::TracksCorpseAndPermissions);
 	}
 
 private:
@@ -57,6 +59,58 @@ private:
 			since = frame["seq"].asUInt();
 			now += 200ms;
 		}
+	}
+
+	void RechecksLiveTarget() {
+		using namespace std::chrono_literals;
+		Spire::Positions positions;
+		auto now = Clock::now();
+		Spire::Source source{4, 31, 1};
+		Spire::Identity actor{10, 20, 30, 40};
+		auto visit = [&](auto emit) {
+			emit(1, Spire::Kind::Player, 1, 2, 3, 4, "Scout", 0, 0, {1, 0, 0, 6, 3}, actor, Spire::Move | Spire::Kick);
+		};
+		auto token = Changes(positions.Sample(true, source, 0, now, visit))[0][15].asUInt();
+		TEST_ASSERT(token && positions.CanAct(source, 1, Spire::Kind::Player, actor, token, Spire::Kick, now));
+		TEST_ASSERT(!positions.CanAct({4, 0, 1}, 1, Spire::Kind::Player, actor, token, Spire::Kick, now));
+		TEST_ASSERT(!positions.CanAct(source, 1, Spire::Kind::NPC, actor, token, Spire::Kick, now));
+		TEST_ASSERT(!positions.CanAct(source, 1, Spire::Kind::Player, actor, token, Spire::Ban, now));
+		TEST_ASSERT(!positions.CanAct(source, 1, Spire::Kind::Player, actor, token, Spire::Move, now + 3s));
+		// A second viewer requests a snapshot. The first viewer's selection is still valid.
+		TEST_ASSERT(Changes(positions.Sample(true, source, 0, now + 200ms, visit))[0][15].asUInt() == token);
+		actor.owner++;
+		TEST_ASSERT(!positions.CanAct(source, 1, Spire::Kind::Player, actor, token, Spire::Kick, now + 300ms));
+		auto updated = Changes(positions.Sample(true, source, 2, now + 400ms, visit));
+		TEST_ASSERT(updated.size() == 1 && updated[0][15].asUInt() != token);
+		TEST_ASSERT(!positions.CanAct(source, 1, Spire::Kind::Player, actor, token, Spire::Kick, now + 400ms));
+		TEST_ASSERT(Spire::ParseAction("run") == 0 && Spire::ParseAction("ban") == Spire::Ban);
+	}
+
+	void TracksCorpseAndPermissions() {
+		using namespace std::chrono_literals;
+		Spire::Positions positions;
+		auto now = Clock::now();
+		Spire::Source source{4, 0, 0};
+		Spire::Identity key{12, 13, 14, 0};
+		auto kind = Spire::Kind::NPC;
+		uint32_t mask = Spire::Kill | Spire::Move;
+		auto visit = [&](auto emit) {
+			emit(2, kind, 1, 2, 3, 4, "Orc", 14, 0, {54, 2, 1, 6, 3, 12}, key, mask);
+		};
+		auto old = Changes(positions.Sample(true, source, 0, now, visit))[0][15].asUInt();
+		kind = Spire::Kind::NPCCorpse;
+		mask = Spire::Remove | Spire::Move;
+		auto corpse = Changes(positions.Sample(true, source, 1, now + 200ms, visit));
+		auto token = corpse[0][15].asUInt();
+		TEST_ASSERT(corpse[0][1].asInt() == 3 && corpse[0][16].asUInt() == mask && token != old);
+		TEST_ASSERT(!positions.CanAct(source, 2, kind, key, old, Spire::Move, now + 200ms));
+		TEST_ASSERT(positions.CanAct(source, 2, kind, key, token, Spire::Remove, now + 200ms));
+		mask = 0;
+		auto locked = Changes(positions.Sample(true, source, 2, now + 400ms, visit));
+		TEST_ASSERT(locked[0][16].asUInt() == 0 && locked[0][15].asUInt() == token);
+		TEST_ASSERT(!positions.CanAct(source, 2, kind, key, token, Spire::Remove, now + 400ms));
+		auto gone = positions.Sample(true, source, 3, now + 600ms, [](auto) {});
+		TEST_ASSERT(gone["removed"].size() == 1 && gone["removed"][0].asUInt() == 2);
 	}
 
 	void StationaryNpcLevelChange() {
