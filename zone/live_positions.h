@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -51,6 +52,29 @@ inline uint32_t ParseAction(std::string_view name)
 	if (name == "restore") return Restore;
 	if (name == "remove") return Remove;
 	return 0;
+}
+
+struct Destination {
+	float x, y, z;
+};
+
+// Teleport already supplies EQ Z. Play sends the local model's feet, so
+// apply the summoned player's current offset even if their race changed.
+inline std::optional<Destination> ReadDestination(const Json::Value &point, float z_offset = 0)
+{
+	if (!point.isObject() || point.size() != 3) {
+		return std::nullopt;
+	}
+	for (const auto *axis : {"x", "y", "z"}) {
+		if (!point[axis].isNumeric() || !std::isfinite(point[axis].asDouble()) || std::abs(point[axis].asDouble()) > 100000) {
+			return std::nullopt;
+		}
+	}
+	const auto z = point["z"].asDouble() + z_offset;
+	if (!std::isfinite(z) || std::abs(z) > 100000) {
+		return std::nullopt;
+	}
+	return Destination{point["x"].asFloat(), point["y"].asFloat(), static_cast<float>(z)};
 }
 
 // Numeric only. Neither the object address nor character, account or saved

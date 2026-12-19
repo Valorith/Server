@@ -1402,18 +1402,14 @@ static const char *BanLivePlayer(Client *client, const std::string &reason)
 	return "ok";
 }
 
-static const char *MoveLiveTarget(const LiveTarget &target, const Json::Value &point)
+static const char *MoveLiveTarget(const LiveTarget &target, const Json::Value &point, float z_offset = 0)
 {
-	if (!point.isObject()) {
+	const auto destination = Spire::ReadDestination(point, z_offset);
+	if (!destination) {
 		return "invalid";
 	}
-	for (const auto *axis : {"x", "y", "z"}) {
-		if (!point[axis].isNumeric() || !std::isfinite(point[axis].asDouble()) || std::abs(point[axis].asDouble()) > 100000) {
-			return "invalid";
-		}
-	}
 	auto *mob = target.mob;
-	const glm::vec4 p(point["x"].asFloat(), point["y"].asFloat(), point["z"].asFloat(), mob->GetHeading());
+	const glm::vec4 p(destination->x, destination->y, destination->z, mob->GetHeading());
 	if (target.kind == Spire::Kind::Player) {
 		mob->CastToClient()->MovePC(zone->GetZoneID(), zone->GetInstanceID(), p.x, p.y, p.z, p.w, 2, GMSummon);
 	} else if (target.kind == Spire::Kind::PlayerCorpse) {
@@ -1447,6 +1443,10 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 
 	const auto action = Spire::ParseAction(params["action"].asString());
 	const auto kind = static_cast<Spire::Kind>(params["kind"].asUInt());
+	if (params.isMember("position") != (action == Spire::Move) ||
+		params.isMember("play_feet") != (action == Spire::Summon && kind == Spire::Kind::Player)) {
+		return result("invalid");
+	}
 	const auto id = static_cast<uint16_t>(params["id"].asUInt());
 	const auto target = FindLiveTarget(kind, id);
 	auto *mob = target.mob;
@@ -1493,10 +1493,8 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 			mob->CastToCorpse()->DepopNPCCorpse();
 			return result("ok");
 		case Spire::Summon:
-			// The client list supplies the confirmed ground point at the
-			// editor camera. Use the same GMSummon path as #summon.
 			if (kind == Spire::Kind::Player) {
-				return result(MoveLiveTarget(target, params["position"]));
+				return result(MoveLiveTarget(target, params["play_feet"], mob->GetZOffset()));
 			}
 			[[fallthrough]];
 		case Spire::Restore: {

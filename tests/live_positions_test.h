@@ -2,6 +2,7 @@
 
 #include "zone/live_positions.h"
 #include "cppunit/cpptest.h"
+#include <limits>
 #include <stdexcept>
 
 class LivePositionsTest : public Test::Suite {
@@ -14,6 +15,7 @@ public:
 		TEST_ADD(LivePositionsTest::RechecksLiveTarget);
 		TEST_ADD(LivePositionsTest::TracksCorpseAndPermissions);
 		TEST_ADD(LivePositionsTest::DistinguishesRecoveryFromModeration);
+		TEST_ADD(LivePositionsTest::PlacesPlayerAtPlayFeet);
 	}
 
 private:
@@ -85,6 +87,25 @@ private:
 		TEST_ASSERT(updated.size() == 1 && updated[0][15].asUInt() != token);
 		TEST_ASSERT(!positions.CanAct(source, 1, Spire::Kind::Player, actor, token, Spire::Kick, now + 400ms));
 		TEST_ASSERT(Spire::ParseAction("run") == 0 && Spire::ParseAction("ban") == Spire::Ban);
+	}
+
+	void PlacesPlayerAtPlayFeet() {
+		Json::Value point;
+		point["x"] = 12.125;
+		point["y"] = -45.5;
+		TEST_ASSERT(!Spire::ReadDestination(point, 3.75f));
+		point["z"] = -8;
+		const auto human = Spire::ReadDestination(point, 3.75f);
+		const auto illusion = Spire::ReadDestination(point, 6.f);
+		const auto teleport = Spire::ReadDestination(point);
+		TEST_ASSERT(human && human->x == 12.125f && human->y == -45.5f && human->z == -4.25f);
+		TEST_ASSERT(illusion && illusion->z == -2.f);
+		TEST_ASSERT(teleport && teleport->z == -8.f);
+		TEST_ASSERT(!Spire::ReadDestination(point, std::numeric_limits<float>::quiet_NaN()));
+		point["z"] = 99999;
+		TEST_ASSERT(!Spire::ReadDestination(point, 3.75f));
+		point["z"] = "0";
+		TEST_ASSERT(!Spire::ReadDestination(point));
 	}
 
 	void DistinguishesRecoveryFromModeration() {
