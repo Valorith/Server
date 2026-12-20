@@ -779,6 +779,136 @@ void NPC::ClearLootItems()
 	}
 }
 
+bool NPC::RemoveLootItemAt(size_t index, uint32 expected_item_id)
+{
+	if (index >= m_loot_items.size()) {
+		return false;
+	}
+	auto it = m_loot_items.begin();
+	std::advance(it, index);
+	LootItem *item = *it;
+	if (!item || item->item_id != expected_item_id) {
+		return false;
+	}
+	const int16 equip_slot = item->equip_slot;
+	m_loot_items.erase(it);
+	safe_delete(item);
+
+	if (equip_slot >= EQ::invslot::EQUIPMENT_BEGIN && equip_slot <= EQ::invslot::EQUIPMENT_END) {
+		equipment[equip_slot] = 0;
+		GetInv().DeleteItem(equip_slot);
+		const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(equip_slot);
+		if (material != EQ::textures::materialInvalid) {
+			SendWearChange(material);
+		}
+		CalcBonuses();
+	}
+
+	UpdateEquipmentLight();
+	if (UpdateActiveLight()) {
+		SendAppearancePacket(AppearanceType::Light, GetActiveLightType());
+	}
+	return true;
+}
+
+bool NPC::UpdateLootItemAt(
+	size_t index,
+	uint32 expected_item_id,
+	uint16 charges,
+	bool equip_item,
+	const std::array<uint32, 6> &augments
+)
+{
+	if (index >= m_loot_items.size()) {
+		return false;
+	}
+	auto it = m_loot_items.begin();
+	std::advance(it, index);
+	LootItem *item = *it;
+	if (!item || item->item_id != expected_item_id) {
+		return false;
+	}
+
+	const bool was_equipped = item->equip_slot >= EQ::invslot::EQUIPMENT_BEGIN &&
+		item->equip_slot <= EQ::invslot::EQUIPMENT_END;
+	if (equip_item && !was_equipped) {
+		m_loot_items.erase(it);
+		safe_delete(item);
+		AddItem(expected_item_id, charges, true, augments[0], augments[1], augments[2], augments[3], augments[4], augments[5]);
+		return true;
+	}
+
+	item->charges = charges;
+	item->aug_1   = augments[0];
+	item->aug_2   = augments[1];
+	item->aug_3   = augments[2];
+	item->aug_4   = augments[3];
+	item->aug_5   = augments[4];
+	item->aug_6   = augments[5];
+
+	if (was_equipped && !equip_item) {
+		const int16 equip_slot = item->equip_slot;
+		item->equip_slot       = EQ::invslot::SLOT_INVALID;
+		equipment[equip_slot]  = 0;
+		GetInv().DeleteItem(equip_slot);
+		const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(equip_slot);
+		if (material != EQ::textures::materialInvalid) {
+			SendWearChange(material);
+		}
+		CalcBonuses();
+	} else if (was_equipped) {
+		auto *inst = database.CreateItem(
+			expected_item_id,
+			charges,
+			augments[0],
+			augments[1],
+			augments[2],
+			augments[3],
+			augments[4],
+			augments[5]
+		);
+		if (inst) {
+			GetInv().PutItem(item->equip_slot, *inst);
+			safe_delete(inst);
+			CalcBonuses();
+		}
+	}
+
+	UpdateEquipmentLight();
+	if (UpdateActiveLight()) {
+		SendAppearancePacket(AppearanceType::Light, GetActiveLightType());
+	}
+	return true;
+}
+
+void NPC::ClearLootItemsWithWear()
+{
+	bool recalc = false;
+	for (LootItem *item : m_loot_items) {
+		if (!item) {
+			continue;
+		}
+		if (item->equip_slot >= EQ::invslot::EQUIPMENT_BEGIN && item->equip_slot <= EQ::invslot::EQUIPMENT_END) {
+			equipment[item->equip_slot] = 0;
+			GetInv().DeleteItem(item->equip_slot);
+			const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(item->equip_slot);
+			if (material != EQ::textures::materialInvalid) {
+				SendWearChange(material);
+			}
+			recalc = true;
+		}
+		safe_delete(item);
+	}
+	m_loot_items.clear();
+	if (recalc) {
+		CalcBonuses();
+	}
+	UpdateEquipmentLight();
+	if (UpdateActiveLight()) {
+		SendAppearancePacket(AppearanceType::Light, GetActiveLightType());
+	}
+}
+
 void NPC::QueryLoot(Client *to, bool is_pet_query)
 {
 	if (!m_loot_items.empty()) {

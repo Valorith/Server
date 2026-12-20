@@ -20,6 +20,7 @@ public:
 		TEST_ADD(LivePositionsTest::ExcludesServerHelpers);
 		TEST_ADD(LivePositionsTest::TracksOnlineClientsAfterHover);
 		TEST_ADD(LivePositionsTest::RejectsRecycledIncarnations);
+		TEST_ADD(LivePositionsTest::ValidatesLiveInspectAndInventoryHelpers);
 	}
 
 private:
@@ -117,7 +118,7 @@ private:
 	void ClassifiesSwarmPets() {
 		const auto npc = Spire::DescribeNpc(0, 0, true);
 		TEST_ASSERT(npc.kind == Spire::Kind::NPC && npc.owner == 0);
-		TEST_ASSERT(npc.actions == (Spire::Move | Spire::Heal | Spire::Kill | Spire::Depop));
+		TEST_ASSERT(npc.actions == (Spire::Move | Spire::Heal | Spire::Kill | Spire::Depop | Spire::EditLoot));
 		const auto swarm = Spire::DescribeNpc(0, 42, true);
 		TEST_ASSERT(swarm.kind == Spire::Kind::Pet && swarm.owner == 42);
 		TEST_ASSERT(swarm.actions == (Spire::Move | Spire::Heal));
@@ -206,7 +207,7 @@ private:
 	}
 
 	void DistinguishesRecoveryFromModeration() {
-		TEST_ASSERT(Spire::PlayerActions(0, false) == (Spire::Move | Spire::Heal | Spire::Kill | Spire::Kick | Spire::Ban | Spire::Summon));
+		TEST_ASSERT(Spire::PlayerActions(0, false) == (Spire::Move | Spire::Heal | Spire::Kill | Spire::Kick | Spire::Ban | Spire::Summon | Spire::EditInventory));
 		TEST_ASSERT(Spire::PlayerActions(-1, false) == Spire::Ban);
 		TEST_ASSERT(!Spire::PlayerActions(-2, false));
 		TEST_ASSERT(!Spire::PlayerActions(100, false));
@@ -286,5 +287,49 @@ private:
 		});
 		TEST_ASSERT(reuse["removed"].size() == 1 && reuse["removed"][0].asUInt() == 1);
 		TEST_ASSERT(Changes(reuse).size() == 1 && Changes(reuse)[0][6].asString() == "Pet \"Q\"");
+	}
+
+	void ValidatesLiveInspectAndInventoryHelpers() {
+		using namespace std::chrono_literals;
+		Spire::Positions positions;
+		auto now = Clock::now();
+		Spire::Source source{4, 0, 0};
+		Spire::Identity player_id{7, 101, 202};
+		auto visit = [&](auto emit) {
+			// Read-only mode (actions == 0) still permits CanInspect on observed targets.
+			emit(3, Spire::Kind::Player, 1, 2, 3, 4, "Hero", 0, 0, {1, 0, 0, 6, 3, 50}, player_id, 0);
+		};
+		auto token = Changes(positions.Sample(true, source, 0, now, visit))[0][15].asUInt();
+		TEST_ASSERT(token != 0);
+		TEST_ASSERT(positions.CanInspect(source, 3, Spire::Kind::Player, player_id, token, now));
+		TEST_ASSERT(!positions.CanAct(source, 3, Spire::Kind::Player, player_id, token, Spire::EditInventory, now));
+		TEST_ASSERT(!positions.CanInspect({4, 1, 0}, 3, Spire::Kind::Player, player_id, token, now));
+		TEST_ASSERT(!positions.CanInspect(source, 3, Spire::Kind::NPC, player_id, token, now));
+		TEST_ASSERT(!positions.CanInspect(source, 3, Spire::Kind::Player, player_id, token, now + 3s));
+
+		TEST_ASSERT(Spire::ValidLiveLootOp("add") && Spire::ValidLiveLootOp("update") &&
+			Spire::ValidLiveLootOp("remove") && Spire::ValidLiveLootOp("clear") && Spire::ValidLiveLootOp("coin"));
+		TEST_ASSERT(!Spire::ValidLiveLootOp("drop"));
+
+		TEST_ASSERT(Spire::ValidLiveInventoryOp("set_item") && Spire::ValidLiveInventoryOp("update_item") &&
+			Spire::ValidLiveInventoryOp("remove_item") && Spire::ValidLiveInventoryOp("move_item") &&
+			Spire::ValidLiveInventoryOp("set_coin"));
+		TEST_ASSERT(!Spire::ValidLiveInventoryOp("summon"));
+
+		TEST_ASSERT(Spire::CanEquipInSlot(13, 1u << 13));
+		TEST_ASSERT(!Spire::CanEquipInSlot(14, 1u << 13));
+		TEST_ASSERT(!Spire::CanEquipInSlot(23, 0xFFFFFFFFu));
+		TEST_ASSERT(!Spire::CanEquipInSlot(-1, 0xFFFFFFFFu));
+
+		TEST_ASSERT(Spire::CanPlaceInContainer(false, 2, 4));
+		TEST_ASSERT(!Spire::CanPlaceInContainer(false, 5, 4));
+		TEST_ASSERT(!Spire::CanPlaceInContainer(true, 1, 4));
+
+		const uint64_t rof2_mask = 0x00000003FFFFFFFFull;
+		TEST_ASSERT(Spire::IsLivePossessionsSlot(0, rof2_mask));
+		TEST_ASSERT(Spire::IsLivePossessionsSlot(32, rof2_mask));
+		TEST_ASSERT(Spire::IsLivePossessionsSlot(33, rof2_mask));
+		TEST_ASSERT(!Spire::IsLivePossessionsSlot(34, rof2_mask));
+		TEST_ASSERT(!Spire::IsLivePossessionsSlot(31, 0x000000027FFFFFFFull)); // 8-bag client lacks General9/10
 	}
 };

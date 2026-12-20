@@ -33,11 +33,17 @@ An `ok` reply contains `seq`, `full`, `rows` and `removed`. The rows string enco
 
 | Target | Actions and mask values |
 | --- | --- |
-| Regular player | `move` 1, `heal` 2, `kill` 4, `kick` 16, `ban` 32, `summon` 64 |
-| NPC | `move` 1, `heal` 2, `kill` 4, `depop` 8 |
+| Regular player | `move` 1, `heal` 2, `kill` 4, `kick` 16, `ban` 32, `summon` 64, `edit_inventory` 1024 |
+| NPC | `move` 1, `heal` 2, `kill` 4, `depop` 8, `edit_loot` 512 |
 | Pet, including a swarm pet | `move` 1, `heal` 2 |
-| NPC corpse | `move` 1, `remove` 256 |
+| NPC corpse | `move` 1, `remove` 256, `edit_loot` 512 |
 | Saved player corpse | `move` 1, `summon` 64 with an available owner, `restore` 128 when eligible |
+
+## Live loot and player inventory inspection & editing
+
+- `live_inspect` requires `Zone:EnableSpireLivePositions` (read-only) and returns either the actual in-memory loot items and carried coin on a live NPC, pet or NPC corpse, or a live player's character stats, carried coin, equipment slots (`0..22`), general inventory slots (`23..32` per the client's `PossessionsBitmask`), cursor slot (`33`), and the contents of every equipped bag.
+- `live_loot_edit` requires `Zone:EnableSpireLiveActions` and `EditLoot` (512). Supports `add`, `update`, `remove`, `clear` and `coin` on live NPCs and unlooted NPC corpses, updating equipped weapon/armor visuals (`SendWearChange`) and light when NPC loot changes.
+- `live_inventory_edit` requires `Zone:EnableSpireLiveActions`, `EditInventory` (1024), `CheckLivePlayer`, and an idle client (not dead, zoning, looting, or trading). Supports `set_item`, `update_item`, `remove_item`, `move_item` (preserving bag contents and evolving item state) and `set_coin`, persisting changes to the database and resyncing the live game client immediately.
 
 - `move` takes a finite `position` object with EQ `x`, `y` and `z` in the same instance. Moving an NPC leaves its spawn record unchanged. A saved corpse’s new location persists.
 - Both player moves and summons target the selected instance explicitly, including the base zone when public instances or dynamic shards exist. Changing a pet’s owner invalidates any pending action on it.

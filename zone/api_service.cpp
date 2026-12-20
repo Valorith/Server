@@ -36,6 +36,7 @@
 #include "zone/zonedb.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <unordered_map>
@@ -1013,7 +1014,7 @@ static LiveTarget DescribeLive(Corpse *corpse, bool manage, const LiveOwners *ow
 		return target;
 	}
 	if (!player) {
-		target.actions = Spire::Move | Spire::Remove;
+		target.actions = Spire::Move | Spire::Remove | Spire::EditLoot;
 	} else if (corpse->GetCorpseDBID() && corpse->GetCharID()) {
 		// Returning a corpse reveals its owner's current position. A
 		// visible staff member can recover a corpse without being a
@@ -1533,6 +1534,879 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 	return result("invalid");
 }
 
+static bool ReadAugmentsParam(const Json::Value &value, std::array<uint32, 6> &out)
+{
+	out.fill(0);
+	if (value.isNull()) {
+		return true;
+	}
+	if (!value.isArray() || value.size() > 6) {
+		return false;
+	}
+	for (Json::ArrayIndex i = 0; i < value.size(); ++i) {
+		if (!value[i].isUInt()) {
+			return false;
+		}
+		const uint32 aug_id = value[i].asUInt();
+		if (aug_id != 0 && !database.GetItem(aug_id)) {
+			return false;
+		}
+		out[i] = aug_id;
+	}
+	return true;
+}
+
+static Json::Value SerializeLiveLootItem(size_t index, const LootItem *li)
+{
+	Json::Value row(Json::objectValue);
+	row["index"] = static_cast<Json::UInt64>(index);
+	row["item_id"] = li->item_id;
+	row["charges"] = li->charges;
+	row["equip_slot"] = li->equip_slot;
+	row["equipped"] = li->equip_slot >= EQ::invslot::EQUIPMENT_BEGIN && li->equip_slot <= EQ::invslot::EQUIPMENT_END;
+	row["attuned"] = li->attuned;
+
+	Json::Value augs(Json::arrayValue);
+	const uint32 aug_ids[6] = {li->aug_1, li->aug_2, li->aug_3, li->aug_4, li->aug_5, li->aug_6};
+	Json::Value aug_names(Json::arrayValue);
+	Json::Value aug_icons(Json::arrayValue);
+	for (uint32 aug_id : aug_ids) {
+		augs.append(aug_id);
+		const auto *aug = aug_id ? database.GetItem(aug_id) : nullptr;
+		aug_names.append(aug ? aug->Name : "");
+		aug_icons.append(aug ? aug->Icon : 0);
+	}
+	row["augments"] = augs;
+	row["augment_names"] = aug_names;
+	row["augment_icons"] = aug_icons;
+
+	if (const auto *item = database.GetItem(li->item_id)) {
+		row["name"] = item->Name;
+		row["icon"] = item->Icon;
+		row["stackable"] = item->Stackable;
+		row["stack_size"] = item->StackSize;
+		row["max_charges"] = item->MaxCharges;
+		row["slots"] = item->Slots;
+		row["item_class"] = item->ItemClass;
+		Json::Value aug_types(Json::arrayValue);
+		for (int i = 0; i < 6; ++i) {
+			aug_types.append(item->AugSlotType[i]);
+		}
+		row["aug_slot_types"] = aug_types;
+	} else {
+		row["name"] = fmt::format("Unknown Item #{}", li->item_id);
+		row["icon"] = 0;
+		row["stackable"] = false;
+		row["stack_size"] = 1;
+		row["max_charges"] = 0;
+		row["slots"] = 0;
+		row["item_class"] = 0;
+	}
+	return row;
+}
+
+static Json::Value SerializeLiveLoot(const LiveTarget &target, bool editable)
+{
+	Json::Value response(Json::objectValue);
+	response["status"] = "ok";
+	response["kind"] = static_cast<int>(target.kind);
+	response["editable"] = editable;
+	response["busy"] = false;
+
+	Json::Value coin(Json::objectValue);
+	Json::Value items(Json::arrayValue);
+	if (target.kind == Spire::Kind::NPC || target.kind == Spire::Kind::Pet) {
+		auto *npc = target.mob->CastToNPC();
+		response["loottable_id"] = npc->GetLoottableID();
+		coin["platinum"] = npc->GetPlatinum();
+		coin["gold"] = npc->GetGold();
+		coin["silver"] = npc->GetSilver();
+		coin["copper"] = npc->GetCopper();
+		size_t idx = 0;
+		for (const LootItem *li : npc->GetLootItems()) {
+			if (li) {
+				items.append(SerializeLiveLootItem(idx, li));
+			}
+			++idx;
+		}
+	} else if (target.kind == Spire::Kind::NPCCorpse) {
+		auto *corpse = target.mob->CastToCorpse();
+		response["busy"] = corpse->IsBeingLooted();
+		if (corpse->IsBeingLooted()) {
+			response["editable"] = false;
+		}
+		coin["platinum"] = corpse->GetPlatinum();
+		coin["gold"] = corpse->GetGold();
+		coin["silver"] = corpse->GetSilver();
+		coin["copper"] = corpse->GetCopper();
+		size_t idx = 0;
+		for (const LootItem *li : corpse->GetLootItems()) {
+			if (li) {
+				items.append(SerializeLiveLootItem(idx, li));
+			}
+			++idx;
+		}
+	}
+	response["coin"] = coin;
+	response["items"] = items;
+	return response;
+}
+
+static Json::Value SerializePlayerItem(int16 slot_id, const EQ::ItemInstance *inst, int bag_index = -1)
+{
+	Json::Value row(Json::objectValue);
+	const auto *item = inst->GetItem();
+	row["slot_id"] = slot_id;
+	if (bag_index >= 0) {
+		row["bag_index"] = bag_index;
+	}
+	row["item_id"] = inst->GetID();
+	row["charges"] = inst->GetCharges();
+	row["attuned"] = inst->IsAttuned();
+	row["color"] = inst->GetColor();
+
+	Json::Value augs(Json::arrayValue);
+	Json::Value aug_names(Json::arrayValue);
+	Json::Value aug_icons(Json::arrayValue);
+	for (int i = 0; i < 6; ++i) {
+		const uint32 aug_id = inst->GetAugmentItemID(i);
+		augs.append(aug_id);
+		const auto *aug = aug_id ? database.GetItem(aug_id) : nullptr;
+		aug_names.append(aug ? aug->Name : "");
+		aug_icons.append(aug ? aug->Icon : 0);
+	}
+	row["augments"] = augs;
+	row["augment_names"] = aug_names;
+	row["augment_icons"] = aug_icons;
+
+	if (item) {
+		row["name"] = item->Name;
+		row["icon"] = item->Icon;
+		row["is_bag"] = inst->IsClassBag();
+		row["bag_slots"] = inst->IsClassBag() ? item->BagSlots : 0;
+		row["bag_size"] = inst->IsClassBag() ? item->BagSize : 0;
+		row["bag_wr"] = inst->IsClassBag() ? item->BagWR : 0;
+		row["bag_type"] = inst->IsClassBag() ? item->BagType : 0;
+		row["stackable"] = item->Stackable;
+		row["stack_size"] = item->StackSize;
+		row["max_charges"] = item->MaxCharges;
+		row["item_slots"] = item->Slots;
+		row["item_size"] = item->Size;
+		row["no_drop"] = item->NoDrop == 0;
+		row["lore"] = item->LoreFlag;
+		row["attuneable"] = item->Attuneable;
+		Json::Value aug_types(Json::arrayValue);
+		for (int i = 0; i < 6; ++i) {
+			aug_types.append(item->AugSlotType[i]);
+		}
+		row["aug_slot_types"] = aug_types;
+		if (inst->IsClassBag() && EQ::InventoryProfile::SupportsContainers(slot_id)) {
+			row["bag_slot_base"] = EQ::InventoryProfile::CalcSlotId(slot_id, EQ::invbag::SLOT_BEGIN);
+		}
+	} else {
+		row["name"] = fmt::format("Unknown Item #{}", inst->GetID());
+		row["icon"] = 0;
+		row["is_bag"] = false;
+		row["bag_slots"] = 0;
+	}
+	return row;
+}
+
+static bool IsClientInventoryBusy(Client *client)
+{
+	return !client || client->IsDead() || client->IsZoning() || client->IsLooting() ||
+		(client->trade && client->trade->state != TradeNone);
+}
+
+static Json::Value SerializePlayerInventory(Client *client, bool editable)
+{
+	Json::Value response(Json::objectValue);
+	const bool busy = IsClientInventoryBusy(client);
+	const bool staff = client->GetGM() || client->Admin() != 0;
+	response["status"] = "ok";
+	response["kind"] = static_cast<int>(Spire::Kind::Player);
+	response["editable"] = editable && !busy && !staff;
+	response["busy"] = busy;
+	response["staff"] = staff;
+
+	const uint64 possessions_mask = client->GetInv().GetLookup()->PossessionsBitmask;
+	int general_slots = 0;
+	for (int16 s = EQ::invslot::GENERAL_BEGIN; s <= EQ::invslot::GENERAL_END; ++s) {
+		if (Spire::IsLivePossessionsSlot(s, possessions_mask)) {
+			++general_slots;
+		}
+	}
+
+	Json::Value ch(Json::objectValue);
+	ch["name"] = client->GetCleanName();
+	ch["level"] = client->GetLevel();
+	ch["class_id"] = client->GetClass();
+	ch["race_id"] = client->GetBaseRace();
+	ch["gender"] = client->GetBaseGender();
+	ch["deity"] = client->GetDeity();
+	ch["hp"] = static_cast<Json::Int64>(client->GetHP());
+	ch["max_hp"] = static_cast<Json::Int64>(client->GetMaxHP());
+	ch["mana"] = static_cast<Json::Int64>(client->GetMana());
+	ch["max_mana"] = static_cast<Json::Int64>(client->GetMaxMana());
+	ch["endurance"] = static_cast<Json::Int64>(client->GetEndurance());
+	ch["max_endurance"] = static_cast<Json::Int64>(client->GetMaxEndurance());
+	ch["ac"] = client->GetAC();
+	ch["atk"] = client->GetATKRating();
+	ch["weight"] = client->CalcCurrentWeight();
+	ch["str"] = client->GetSTR();
+	ch["sta"] = client->GetSTA();
+	ch["agi"] = client->GetAGI();
+	ch["dex"] = client->GetDEX();
+	ch["wis"] = client->GetWIS();
+	ch["int"] = client->GetINT();
+	ch["cha"] = client->GetCHA();
+	ch["pr"] = client->GetPR();
+	ch["mr"] = client->GetMR();
+	ch["dr"] = client->GetDR();
+	ch["fr"] = client->GetFR();
+	ch["cr"] = client->GetCR();
+	ch["cor"] = client->GetCorrup();
+	ch["general_slots"] = general_slots;
+	ch["possessions_mask"] = fmt::format("{}", possessions_mask);
+	response["character"] = ch;
+
+	Json::Value coin(Json::objectValue);
+	coin["platinum"] = client->GetPlatinum();
+	coin["gold"] = client->GetGold();
+	coin["silver"] = client->GetSilver();
+	coin["copper"] = client->GetCopper();
+	response["coin"] = coin;
+
+	Json::Value slots(Json::arrayValue);
+	Json::Value bags(Json::objectValue);
+	auto &inv = client->GetInv();
+	for (int16 s = EQ::invslot::POSSESSIONS_BEGIN; s <= EQ::invslot::POSSESSIONS_END; ++s) {
+		if (!Spire::IsLivePossessionsSlot(s, possessions_mask)) {
+			continue;
+		}
+		const EQ::ItemInstance *inst = inv.GetItem(s);
+		if (!inst || !inst->GetItem()) {
+			continue;
+		}
+		slots.append(SerializePlayerItem(s, inst));
+		if (inst->IsClassBag() && EQ::InventoryProfile::SupportsContainers(s)) {
+			Json::Value contents(Json::arrayValue);
+			const uint8 bag_slots = inst->GetItem()->BagSlots;
+			for (uint8 i = 0; i < bag_slots && i <= EQ::invbag::SLOT_END; ++i) {
+				const int16 child_slot = EQ::InventoryProfile::CalcSlotId(s, i);
+				const EQ::ItemInstance *child = inv.GetItem(child_slot);
+				if (child && child->GetItem()) {
+					contents.append(SerializePlayerItem(child_slot, child, i));
+				}
+			}
+			bags[std::to_string(s)] = contents;
+		}
+	}
+	response["slots"] = slots;
+	response["bags"] = bags;
+	return response;
+}
+
+static Json::Value ApiLiveInspect(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+{
+	Json::Value response(Json::objectValue);
+	auto result = [&](const char *status) {
+		response["status"] = status;
+		return response;
+	};
+	if (!IsLiveSource(connection, params) || !RuleB(Zone, EnableSpireLivePositions)) {
+		return result("disabled");
+	}
+	if (!HasSupportIds(params, {"id", "token"}) || params["id"].asUInt() > UINT16_MAX ||
+		!params["kind"].isUInt() || params["kind"].asUInt() > static_cast<uint32_t>(Spire::Kind::PlayerCorpse) ||
+		!params["name"].isString()) {
+		return result("invalid");
+	}
+	const auto kind = static_cast<Spire::Kind>(params["kind"].asUInt());
+	if (kind == Spire::Kind::PlayerCorpse) {
+		return result("invalid");
+	}
+	const auto id = static_cast<uint16_t>(params["id"].asUInt());
+	const auto target = FindLiveTarget(kind, id);
+	if (!target.mob || target.mob->GetID() != id || kind != target.kind || params["name"].asString() != target.name ||
+		!LivePositions().CanInspect(LiveSource(), id, kind, target.Key(), params["token"].asUInt(), std::chrono::steady_clock::now())) {
+		return result("stale");
+	}
+	const bool manage = RuleB(Zone, EnableSpireLiveActions);
+	if (kind == Spire::Kind::Player) {
+		auto *client = target.mob->CastToClient();
+		const bool can_edit = manage && (target.actions & Spire::EditInventory) != 0 && CheckLivePlayer(client) == nullptr;
+		return SerializePlayerInventory(client, can_edit);
+	}
+	const bool can_edit = manage && (target.actions & Spire::EditLoot) != 0;
+	return SerializeLiveLoot(target, can_edit);
+}
+
+static Json::Value ApiLiveLootEdit(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+{
+	Json::Value response(Json::objectValue);
+	auto result = [&](const char *status) {
+		response["status"] = status;
+		return response;
+	};
+	if (!IsLiveSource(connection, params) || !RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
+		return result("disabled");
+	}
+	if (!HasSupportIds(params, {"id", "token"}) || params["id"].asUInt() > UINT16_MAX ||
+		!params["kind"].isUInt() || !params["name"].isString() || !params["op"].isString()) {
+		return result("invalid");
+	}
+	const auto kind = static_cast<Spire::Kind>(params["kind"].asUInt());
+	const auto op = params["op"].asString();
+	if ((kind != Spire::Kind::NPC && kind != Spire::Kind::NPCCorpse) || !Spire::ValidLiveLootOp(op)) {
+		return result("invalid");
+	}
+	const auto id = static_cast<uint16_t>(params["id"].asUInt());
+	const auto target = FindLiveTarget(kind, id);
+	if (!target.mob || target.mob->GetID() != id || kind != target.kind || params["name"].asString() != target.name ||
+		!LivePositions().CanAct(LiveSource(), id, kind, target.Key(), params["token"].asUInt(), Spire::EditLoot, std::chrono::steady_clock::now())) {
+		return result("stale");
+	}
+	if (kind == Spire::Kind::NPCCorpse && target.mob->CastToCorpse()->IsBeingLooted()) {
+		return result("busy");
+	}
+	if (!(target.actions & Spire::EditLoot)) {
+		return result("protected");
+	}
+
+	if (op == "coin") {
+		for (const auto *field : {"platinum", "gold", "silver", "copper"}) {
+			if (!params[field].isUInt() || params[field].asUInt() > 100000000u) {
+				return result("invalid");
+			}
+		}
+		const uint32 p = params["platinum"].asUInt();
+		const uint32 g = params["gold"].asUInt();
+		const uint32 s = params["silver"].asUInt();
+		const uint32 c = params["copper"].asUInt();
+		if (kind == Spire::Kind::NPC) {
+			auto *npc = target.mob->CastToNPC();
+			npc->SetPlatinum(p);
+			npc->SetGold(g);
+			npc->SetSilver(s);
+			npc->SetCopper(c);
+		} else {
+			target.mob->CastToCorpse()->SetCash(c, s, g, p);
+		}
+		return SerializeLiveLoot(target, true);
+	}
+
+	if (op == "clear") {
+		if (kind == Spire::Kind::NPC) {
+			target.mob->CastToNPC()->ClearLootItemsWithWear();
+		} else {
+			auto *corpse = target.mob->CastToCorpse();
+			std::vector<LootItem *> copy(corpse->GetLootItems().begin(), corpse->GetLootItems().end());
+			for (LootItem *li : copy) {
+				if (li) {
+					corpse->RemoveItem(li);
+				}
+			}
+		}
+		return SerializeLiveLoot(target, true);
+	}
+
+	if (op == "add") {
+		if (!params["item_id"].isUInt() || params["item_id"].asUInt() == 0) {
+			return result("invalid");
+		}
+		const uint32 item_id = params["item_id"].asUInt();
+		const auto *item_data = database.GetItem(item_id);
+		if (!item_data) {
+			return result("not_found");
+		}
+		uint16 charges = 1;
+		if (!params["charges"].isNull()) {
+			if (!params["charges"].isUInt() || params["charges"].asUInt() > 65535u) {
+				return result("invalid");
+			}
+			charges = static_cast<uint16>(params["charges"].asUInt());
+		} else if (!item_data->Stackable && item_data->MaxCharges > 0) {
+			charges = static_cast<uint16>(item_data->MaxCharges);
+		}
+		const bool equip = params["equip"].isBool() ? params["equip"].asBool() : false;
+		std::array<uint32, 6> augs{};
+		if (!ReadAugmentsParam(params["augments"], augs)) {
+			return result("invalid");
+		}
+		if (kind == Spire::Kind::NPC) {
+			target.mob->CastToNPC()->AddItem(item_id, charges, equip, augs[0], augs[1], augs[2], augs[3], augs[4], augs[5]);
+		} else {
+			target.mob->CastToCorpse()->AddItem(item_id, charges, 0, augs[0], augs[1], augs[2], augs[3], augs[4], augs[5]);
+		}
+		return SerializeLiveLoot(target, true);
+	}
+
+	if (!params["index"].isUInt() || !params["item_id"].isUInt() || params["item_id"].asUInt() == 0) {
+		return result("invalid");
+	}
+	const size_t index = params["index"].asUInt();
+	const uint32 item_id = params["item_id"].asUInt();
+
+	if (op == "remove") {
+		if (kind == Spire::Kind::NPC) {
+			if (!target.mob->CastToNPC()->RemoveLootItemAt(index, item_id)) {
+				return result("stale");
+			}
+		} else {
+			auto *corpse = target.mob->CastToCorpse();
+			const auto &list = corpse->GetLootItems();
+			if (index >= list.size()) {
+				return result("stale");
+			}
+			auto it = list.begin();
+			std::advance(it, index);
+			if (!(*it) || (*it)->item_id != item_id) {
+				return result("stale");
+			}
+			corpse->RemoveItem(*it);
+		}
+		return SerializeLiveLoot(target, true);
+	}
+
+	if (op == "update") {
+		if (!params["charges"].isUInt() || params["charges"].asUInt() > 65535u) {
+			return result("invalid");
+		}
+		const uint16 charges = static_cast<uint16>(params["charges"].asUInt());
+		const bool equip = params["equip"].isBool() ? params["equip"].asBool() : false;
+		std::array<uint32, 6> augs{};
+		if (!ReadAugmentsParam(params["augments"], augs)) {
+			return result("invalid");
+		}
+		if (kind == Spire::Kind::NPC) {
+			if (!target.mob->CastToNPC()->UpdateLootItemAt(index, item_id, charges, equip, augs)) {
+				return result("stale");
+			}
+		} else {
+			auto *corpse = target.mob->CastToCorpse();
+			const auto &list = corpse->GetLootItems();
+			if (index >= list.size()) {
+				return result("stale");
+			}
+			auto it = list.begin();
+			std::advance(it, index);
+			LootItem *li = *it;
+			if (!li || li->item_id != item_id) {
+				return result("stale");
+			}
+			li->charges = charges;
+			li->aug_1 = augs[0];
+			li->aug_2 = augs[1];
+			li->aug_3 = augs[2];
+			li->aug_4 = augs[3];
+			li->aug_5 = augs[4];
+			li->aug_6 = augs[5];
+		}
+		return SerializeLiveLoot(target, true);
+	}
+
+	return result("invalid");
+}
+
+struct LiveSlotInfo {
+	bool valid = false;
+	bool is_equipment = false;
+	bool is_general = false;
+	bool is_cursor = false;
+	bool is_bag_slot = false;
+	int16 parent_slot = EQ::invslot::SLOT_INVALID;
+	uint8 bag_size = 0;
+};
+
+static LiveSlotInfo ResolveLivePlayerSlot(Client *client, int16 slot_id)
+{
+	LiveSlotInfo info;
+	const uint64 mask = client->GetInv().GetLookup()->PossessionsBitmask;
+	if (slot_id >= EQ::invslot::POSSESSIONS_BEGIN && slot_id <= EQ::invslot::POSSESSIONS_END) {
+		if (!Spire::IsLivePossessionsSlot(slot_id, mask)) {
+			return info;
+		}
+		info.valid = true;
+		info.is_equipment = slot_id >= EQ::invslot::EQUIPMENT_BEGIN && slot_id <= EQ::invslot::EQUIPMENT_END;
+		info.is_general = slot_id >= EQ::invslot::GENERAL_BEGIN && slot_id <= EQ::invslot::GENERAL_END;
+		info.is_cursor = slot_id == EQ::invslot::slotCursor;
+		return info;
+	}
+	if (EQ::ValueWithin(slot_id, EQ::invbag::GENERAL_BAGS_BEGIN, EQ::invbag::GENERAL_BAGS_END)) {
+		const int16 parent = EQ::InventoryProfile::CalcSlotId(slot_id);
+		const uint8 bag_idx = EQ::InventoryProfile::CalcBagIdx(slot_id);
+		if (parent < EQ::invslot::GENERAL_BEGIN || parent > EQ::invslot::GENERAL_END ||
+			!Spire::IsLivePossessionsSlot(parent, mask)) {
+			return info;
+		}
+		const EQ::ItemInstance *bag = client->GetInv().GetItem(parent);
+		if (!bag || !bag->GetItem() || !bag->IsClassBag() || bag_idx >= bag->GetItem()->BagSlots) {
+			return info;
+		}
+		info.valid = true;
+		info.is_bag_slot = true;
+		info.parent_slot = parent;
+		info.bag_size = bag->GetItem()->BagSize;
+		return info;
+	}
+	if (EQ::ValueWithin(slot_id, EQ::invbag::CURSOR_BAG_BEGIN, EQ::invbag::CURSOR_BAG_END)) {
+		const uint8 bag_idx = EQ::InventoryProfile::CalcBagIdx(slot_id);
+		const EQ::ItemInstance *bag = client->GetInv().GetItem(EQ::invslot::slotCursor);
+		if (!bag || !bag->GetItem() || !bag->IsClassBag() || bag_idx >= bag->GetItem()->BagSlots) {
+			return info;
+		}
+		info.valid = true;
+		info.is_bag_slot = true;
+		info.parent_slot = EQ::invslot::slotCursor;
+		info.bag_size = bag->GetItem()->BagSize;
+		return info;
+	}
+	return info;
+}
+
+static bool BagHasContents(const EQ::ItemInstance *inst)
+{
+	if (!inst || !inst->GetItem() || !inst->IsClassBag()) {
+		return false;
+	}
+	for (uint8 i = 0; i < inst->GetItem()->BagSlots && i <= EQ::invbag::SLOT_END; ++i) {
+		if (inst->GetItem(i) != nullptr) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void SendLiveSlotDeletePacket(Client *client, int16 slot_id)
+{
+	auto *outapp = new EQApplicationPacket(OP_MoveItem, sizeof(MoveItem_Struct));
+	auto *del = reinterpret_cast<MoveItem_Struct *>(outapp->pBuffer);
+	del->from_slot = static_cast<uint32>(slot_id);
+	del->to_slot = 0xFFFFFFFF;
+	del->number_in_stack = 0xFFFFFFFF;
+	client->QueuePacket(outapp);
+	safe_delete(outapp);
+}
+
+static void RefreshClientEquipmentSlot(Client *client, int16 slot_id)
+{
+	if (slot_id >= EQ::invslot::EQUIPMENT_BEGIN && slot_id <= EQ::invslot::EQUIPMENT_END) {
+		const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(slot_id);
+		if (material != EQ::textures::materialInvalid) {
+			client->SendWearChange(material);
+		}
+	}
+}
+
+static bool HasLoreConflictExcludingSlot(Client *client, const EQ::ItemData *item, int16 excluded_slot)
+{
+	if (!item || !item->LoreFlag) {
+		return false;
+	}
+	const EQ::ItemInstance *existing = client->GetInv().GetItem(excluded_slot);
+	if (existing && existing->GetItem()) {
+		if (item->LoreGroup == -1 && existing->GetID() == item->ID) {
+			return false;
+		}
+		if (item->LoreGroup > 0 && existing->GetItem()->LoreGroup == item->LoreGroup) {
+			return false;
+		}
+	}
+	return client->CheckLoreConflict(item);
+}
+
+static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+{
+	Json::Value response(Json::objectValue);
+	auto result = [&](const char *status) {
+		response["status"] = status;
+		return response;
+	};
+	if (!IsLiveSource(connection, params) || !RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
+		return result("disabled");
+	}
+	if (!HasSupportIds(params, {"id", "token"}) || params["id"].asUInt() > UINT16_MAX ||
+		!params["kind"].isUInt() || params["kind"].asUInt() != static_cast<uint32_t>(Spire::Kind::Player) ||
+		!params["name"].isString() || !params["op"].isString()) {
+		return result("invalid");
+	}
+	const auto op = params["op"].asString();
+	if (!Spire::ValidLiveInventoryOp(op)) {
+		return result("invalid");
+	}
+	const auto id = static_cast<uint16_t>(params["id"].asUInt());
+	const auto target = FindLiveTarget(Spire::Kind::Player, id);
+	if (!target.mob || target.mob->GetID() != id || target.kind != Spire::Kind::Player ||
+		params["name"].asString() != target.name ||
+		!LivePositions().CanAct(LiveSource(), id, Spire::Kind::Player, target.Key(), params["token"].asUInt(), Spire::EditInventory, std::chrono::steady_clock::now())) {
+		return result("stale");
+	}
+	if (!(target.actions & Spire::EditInventory)) {
+		return result("protected");
+	}
+	auto *client = target.mob->CastToClient();
+	if (const auto *denied = CheckLivePlayer(client)) {
+		return result(denied);
+	}
+	if (IsClientInventoryBusy(client)) {
+		return result("busy");
+	}
+
+	if (op == "set_coin") {
+		for (const auto *field : {"platinum", "gold", "silver", "copper"}) {
+			if (!params[field].isUInt() || params[field].asUInt() > 2000000000u) {
+				return result("invalid");
+			}
+		}
+		auto &pp = client->GetPP();
+		pp.platinum = params["platinum"].asUInt();
+		pp.gold = params["gold"].asUInt();
+		pp.silver = params["silver"].asUInt();
+		pp.copper = params["copper"].asUInt();
+		client->SaveCurrency();
+		client->SendMoneyUpdate();
+		return SerializePlayerInventory(client, true);
+	}
+
+	if (op == "move_item") {
+		if (!params["from_slot"].isInt() || !params["to_slot"].isInt() ||
+			!params["expected_from_item_id"].isUInt() || !params["expected_to_item_id"].isUInt()) {
+			return result("invalid");
+		}
+		const int16 from_slot = static_cast<int16>(params["from_slot"].asInt());
+		const int16 to_slot = static_cast<int16>(params["to_slot"].asInt());
+		if (from_slot == to_slot || from_slot < 0 || to_slot < 0) {
+			return result("invalid");
+		}
+		const auto from_info = ResolveLivePlayerSlot(client, from_slot);
+		const auto to_info = ResolveLivePlayerSlot(client, to_slot);
+		if (!from_info.valid || !to_info.valid || from_info.is_cursor || to_info.is_cursor ||
+			from_info.parent_slot == EQ::invslot::slotCursor || to_info.parent_slot == EQ::invslot::slotCursor) {
+			return result("invalid_slot");
+		}
+		if (to_info.parent_slot == from_slot || from_info.parent_slot == to_slot) {
+			return result("invalid_slot");
+		}
+		auto &inv = client->GetInv();
+		EQ::ItemInstance *src = inv.GetItem(from_slot);
+		EQ::ItemInstance *dst = inv.GetItem(to_slot);
+		const uint32 expected_from = params["expected_from_item_id"].asUInt();
+		const uint32 expected_to = params["expected_to_item_id"].asUInt();
+		if (!src || !src->GetItem() || src->GetID() != expected_from ||
+			(dst ? dst->GetID() : 0u) != expected_to) {
+			return result("stale");
+		}
+		if (to_info.is_equipment && (src->IsClassBag() || !Spire::CanEquipInSlot(to_slot, src->GetItem()->Slots))) {
+			return result("invalid_slot");
+		}
+		if (to_info.is_bag_slot && !Spire::CanPlaceInContainer(src->IsClassBag(), src->GetItem()->Size, to_info.bag_size)) {
+			return result("invalid_slot");
+		}
+		if (dst && dst->GetItem()) {
+			if (from_info.is_equipment && (dst->IsClassBag() || !Spire::CanEquipInSlot(from_slot, dst->GetItem()->Slots))) {
+				return result("invalid_slot");
+			}
+			if (from_info.is_bag_slot && !Spire::CanPlaceInContainer(dst->IsClassBag(), dst->GetItem()->Size, from_info.bag_size)) {
+				return result("invalid_slot");
+			}
+		}
+
+		// Move items in-memory without soft-deleting evolving items, persist both slots, then resync client.
+		EQ::ItemInstance *popped_src = inv.PopItem(from_slot);
+		EQ::ItemInstance *popped_dst = dst ? inv.PopItem(to_slot) : nullptr;
+		if (!popped_src) {
+			if (popped_dst) {
+				inv.PushItem(to_slot, popped_dst);
+			}
+			return result("failed");
+		}
+		inv.PushItem(to_slot, popped_src);
+		if (popped_dst) {
+			inv.PushItem(from_slot, popped_dst);
+		}
+		database.SaveInventory(client->CharacterID(), inv.GetItem(from_slot), from_slot);
+		database.SaveInventory(client->CharacterID(), inv.GetItem(to_slot), to_slot);
+
+		SendLiveSlotDeletePacket(client, from_slot);
+		SendLiveSlotDeletePacket(client, to_slot);
+		if (const auto *placed_to = inv.GetItem(to_slot)) {
+			client->SendItemPacket(to_slot, placed_to, ItemPacketTrade);
+		}
+		if (const auto *placed_from = inv.GetItem(from_slot)) {
+			client->SendItemPacket(from_slot, placed_from, ItemPacketTrade);
+		}
+		client->CalcBonuses();
+		RefreshClientEquipmentSlot(client, from_slot);
+		RefreshClientEquipmentSlot(client, to_slot);
+		client->UpdateEquipmentLight();
+		return SerializePlayerInventory(client, true);
+	}
+
+	if (!params["slot_id"].isInt() || !params["expected_item_id"].isUInt()) {
+		return result("invalid");
+	}
+	const int16 slot_id = static_cast<int16>(params["slot_id"].asInt());
+	const auto slot_info = ResolveLivePlayerSlot(client, slot_id);
+	if (!slot_info.valid) {
+		return result("invalid_slot");
+	}
+	auto &inv = client->GetInv();
+	EQ::ItemInstance *existing = inv.GetItem(slot_id);
+	const uint32 expected_item_id = params["expected_item_id"].asUInt();
+	if ((existing ? existing->GetID() : 0u) != expected_item_id) {
+		return result("stale");
+	}
+
+	if (op == "remove_item") {
+		if (!existing) {
+			return result("stale");
+		}
+		const bool force_empty = params["force_empty"].isBool() && params["force_empty"].asBool();
+		if (BagHasContents(existing)) {
+			if (!force_empty) {
+				return result("bag_not_empty");
+			}
+			const uint8 bag_slots = existing->GetItem()->BagSlots;
+			for (uint8 i = 0; i < bag_slots && i <= EQ::invbag::SLOT_END; ++i) {
+				const int16 child_slot = EQ::InventoryProfile::CalcSlotId(slot_id, i);
+				if (inv.GetItem(child_slot)) {
+					client->DeleteItemInInventory(child_slot, 0, true, true);
+				}
+			}
+		}
+		client->DeleteItemInInventory(slot_id, 0, true, true);
+		client->CalcBonuses();
+		RefreshClientEquipmentSlot(client, slot_id);
+		client->UpdateEquipmentLight();
+		return SerializePlayerInventory(client, true);
+	}
+
+	if (op == "update_item") {
+		if (!existing || !existing->GetItem()) {
+			return result("stale");
+		}
+		if (!params["charges"].isInt() || params["charges"].asInt() < 0 || params["charges"].asInt() > 32767) {
+			return result("invalid");
+		}
+		int16 charges = static_cast<int16>(params["charges"].asInt());
+		const auto *item_data = existing->GetItem();
+		if (item_data->Stackable) {
+			if (charges < 1 || charges > item_data->StackSize) {
+				return result("invalid");
+			}
+		}
+		std::array<uint32, 6> augs{};
+		if (!ReadAugmentsParam(params["augments"], augs)) {
+			return result("invalid");
+		}
+		const bool has_augs = std::any_of(augs.begin(), augs.end(), [](uint32 v) { return v != 0; });
+		if (has_augs && (!item_data->IsClassCommon() || item_data->AugType > 0)) {
+			return result("invalid");
+		}
+		existing->SetCharges(charges);
+		if (params["attuned"].isBool()) {
+			existing->SetAttuned(params["attuned"].asBool());
+		}
+		if (params["color"].isUInt()) {
+			existing->SetColor(params["color"].asUInt());
+		}
+		if (!params["augments"].isNull()) {
+			for (int i = 0; i < 6; ++i) {
+				existing->DeleteAugment(i);
+				if (augs[i] != 0) {
+					existing->PutAugment(&database, i, augs[i]);
+				}
+			}
+		}
+		if (slot_id == EQ::invslot::slotCursor) {
+			auto s = inv.cursor_cbegin(), e = inv.cursor_cend();
+			database.SaveCursor(client->CharacterID(), s, e);
+			client->SendItemPacket(slot_id, existing, ItemPacketLimbo);
+		} else {
+			database.SaveInventory(client->CharacterID(), existing, slot_id);
+			client->SendItemPacket(slot_id, existing, ItemPacketTrade);
+		}
+		client->CalcBonuses();
+		RefreshClientEquipmentSlot(client, slot_id);
+		client->UpdateEquipmentLight();
+		return SerializePlayerInventory(client, true);
+	}
+
+	if (op == "set_item") {
+		if (!params["item_id"].isUInt() || params["item_id"].asUInt() == 0) {
+			return result("invalid");
+		}
+		const uint32 item_id = params["item_id"].asUInt();
+		const auto *item_data = database.GetItem(item_id);
+		if (!item_data) {
+			return result("not_found");
+		}
+		if (BagHasContents(existing)) {
+			return result("bag_not_empty");
+		}
+		if (slot_info.is_equipment && (item_data->IsClassBag() || !Spire::CanEquipInSlot(slot_id, item_data->Slots))) {
+			return result("invalid_slot");
+		}
+		if (slot_info.is_bag_slot && !Spire::CanPlaceInContainer(item_data->IsClassBag(), item_data->Size, slot_info.bag_size)) {
+			return result("invalid_slot");
+		}
+		if (HasLoreConflictExcludingSlot(client, item_data, slot_id)) {
+			return result("lore_conflict");
+		}
+		int16 charges = 1;
+		if (!params["charges"].isNull()) {
+			if (!params["charges"].isInt() || params["charges"].asInt() < 0 || params["charges"].asInt() > 32767) {
+				return result("invalid");
+			}
+			charges = static_cast<int16>(params["charges"].asInt());
+		} else if (!item_data->Stackable && item_data->MaxCharges > 0) {
+			charges = item_data->MaxCharges;
+		}
+		if (item_data->Stackable && (charges < 1 || charges > item_data->StackSize)) {
+			return result("invalid");
+		}
+		std::array<uint32, 6> augs{};
+		if (!ReadAugmentsParam(params["augments"], augs)) {
+			return result("invalid");
+		}
+		const bool has_augs = std::any_of(augs.begin(), augs.end(), [](uint32 v) { return v != 0; });
+		if (has_augs && (!item_data->IsClassCommon() || item_data->AugType > 0)) {
+			return result("invalid");
+		}
+
+		EQ::ItemInstance *inst = database.CreateItem(item_data, charges);
+		if (!inst) {
+			return result("failed");
+		}
+		for (int i = 0; i < 6; ++i) {
+			if (augs[i] != 0) {
+				inst->PutAugment(&database, i, augs[i]);
+			}
+		}
+		if (params["attuned"].isBool() && params["attuned"].asBool()) {
+			inst->SetAttuned(true);
+		}
+		if (params["color"].isUInt() && params["color"].asUInt() != 0) {
+			inst->SetColor(params["color"].asUInt());
+		}
+
+		if (existing) {
+			client->DeleteItemInInventory(slot_id, 0, true, true);
+		}
+		if (!client->PutItemInInventory(slot_id, *inst, true)) {
+			safe_delete(inst);
+			return result("failed");
+		}
+		safe_delete(inst);
+		RefreshClientEquipmentSlot(client, slot_id);
+		client->UpdateEquipmentLight();
+		return SerializePlayerInventory(client, true);
+	}
+
+	return result("invalid");
+}
+
 static Json::Value ApiRemoveSupportLockout(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
 	Json::Value response;
@@ -1727,6 +2601,9 @@ void RegisterApiService(std::unique_ptr<EQ::Net::WebsocketServer> &server)
 	server->SetMethodHandler("move_support_target", &ApiMoveSupportTarget, 200);
 	server->SetMethodHandler("get_live_positions", &ApiGetLivePositions, 200);
 	server->SetMethodHandler("live_action", &ApiLiveAction, 200);
+	server->SetMethodHandler("live_inspect", &ApiLiveInspect, 200);
+	server->SetMethodHandler("live_loot_edit", &ApiLiveLootEdit, 200);
+	server->SetMethodHandler("live_inventory_edit", &ApiLiveInventoryEdit, 200);
 	server->SetMethodHandler("get_support_location", &ApiGetSupportLocation, 200);
 	server->SetMethodHandler("finish_support_corpse_move", &ApiFinishSupportCorpseMove, 200);
 	server->SetMethodHandler("restore_support_corpse_exp", &ApiRestoreSupportCorpseExp, 200);

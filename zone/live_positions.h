@@ -20,7 +20,8 @@ enum class Kind { Player, NPC, Pet, NPCCorpse, PlayerCorpse };
 // The zone rechecks every condition when an action is requested.
 enum Action : uint32_t {
 	Move = 1, Heal = 2, Kill = 4, Depop = 8, Kick = 16, Ban = 32,
-	Summon = 64, Restore = 128, Remove = 256
+	Summon = 64, Restore = 128, Remove = 256,
+	EditLoot = 512, EditInventory = 1024
 };
 
 constexpr uint32_t PlayerActions(int status, bool gm)
@@ -30,7 +31,7 @@ constexpr uint32_t PlayerActions(int status, bool gm)
 	}
 	// A temporary suspension can be escalated while the disconnect
 	// is still in flight. Don't offer other actions on that client.
-	return status == -1 ? static_cast<uint32_t>(Ban) : Move | Heal | Kill | Kick | Ban | Summon;
+	return status == -1 ? static_cast<uint32_t>(Ban) : Move | Heal | Kill | Kick | Ban | Summon | EditInventory;
 }
 
 constexpr uint32_t SavedCorpseActions(bool owner_available, bool can_restore)
@@ -87,8 +88,33 @@ struct NpcAccess {
 constexpr NpcAccess DescribeNpc(uint32_t owner, uint32_t swarm_owner, bool manage)
 {
 	const auto id = owner ? owner : swarm_owner;
-	const auto allowed = id ? Move | Heal : Move | Heal | Kill | Depop;
+	const auto allowed = id ? Move | Heal : Move | Heal | Kill | Depop | EditLoot;
 	return {id ? Kind::Pet : Kind::NPC, id, manage ? allowed : 0u};
+}
+
+constexpr bool ValidLiveLootOp(std::string_view op)
+{
+	return op == "add" || op == "update" || op == "remove" || op == "clear" || op == "coin";
+}
+
+constexpr bool ValidLiveInventoryOp(std::string_view op)
+{
+	return op == "set_item" || op == "update_item" || op == "remove_item" || op == "move_item" || op == "set_coin";
+}
+
+constexpr bool CanEquipInSlot(int16_t slot_id, uint32_t item_slots_mask)
+{
+	return slot_id >= 0 && slot_id <= 22 && (item_slots_mask & (1u << static_cast<uint32_t>(slot_id))) != 0;
+}
+
+constexpr bool CanPlaceInContainer(bool item_is_bag, uint8_t item_size, uint8_t bag_size)
+{
+	return !item_is_bag && item_size <= bag_size;
+}
+
+constexpr bool IsLivePossessionsSlot(int16_t slot_id, uint64_t possessions_mask)
+{
+	return slot_id >= 0 && slot_id <= 33 && ((uint64_t(1) << static_cast<uint32_t>(slot_id)) & possessions_mask) != 0;
 }
 
 // As in #zoneshard, -1 explicitly selects the base zone. Zero means
@@ -187,6 +213,17 @@ public:
 		const auto it = points.find(id);
 		return it != points.end() && it->second.kind == kind && it->second.token == token &&
 			it->second.identity == identity && (it->second.actions & action) != 0;
+	}
+
+	bool CanInspect(Source source, uint16_t id, Kind kind, Identity identity, uint32_t token,
+		Clock::time_point now) const
+	{
+		if (source != baseline || !token || now > next_sample + std::chrono::seconds(2)) {
+			return false;
+		}
+		const auto it = points.find(id);
+		return it != points.end() && it->second.kind == kind && it->second.token == token &&
+			it->second.identity == identity;
 	}
 
 	template<typename Visit>
