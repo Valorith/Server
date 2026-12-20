@@ -1680,13 +1680,14 @@ static Json::Value SerializePlayerItem(int16 slot_id, const EQ::ItemInstance *in
 	row["augment_icons"] = aug_icons;
 
 	if (item) {
+		const bool is_bag = inst->IsClassBag() && item->BagSlots > 0;
 		row["name"] = item->Name;
 		row["icon"] = item->Icon;
-		row["is_bag"] = inst->IsClassBag();
-		row["bag_slots"] = inst->IsClassBag() ? item->BagSlots : 0;
-		row["bag_size"] = inst->IsClassBag() ? item->BagSize : 0;
-		row["bag_wr"] = inst->IsClassBag() ? item->BagWR : 0;
-		row["bag_type"] = inst->IsClassBag() ? item->BagType : 0;
+		row["is_bag"] = is_bag;
+		row["bag_slots"] = is_bag ? item->BagSlots : 0;
+		row["bag_size"] = is_bag ? item->BagSize : 0;
+		row["bag_wr"] = is_bag ? item->BagWR : 0;
+		row["bag_type"] = is_bag ? item->BagType : 0;
 		row["stackable"] = item->Stackable;
 		row["stack_size"] = item->StackSize;
 		row["max_charges"] = item->MaxCharges;
@@ -1700,7 +1701,7 @@ static Json::Value SerializePlayerItem(int16 slot_id, const EQ::ItemInstance *in
 			aug_types.append(item->AugSlotType[i]);
 		}
 		row["aug_slot_types"] = aug_types;
-		if (inst->IsClassBag() && EQ::InventoryProfile::SupportsContainers(slot_id)) {
+		if (is_bag && EQ::InventoryProfile::SupportsContainers(slot_id)) {
 			row["bag_slot_base"] = EQ::InventoryProfile::CalcSlotId(slot_id, EQ::invbag::SLOT_BEGIN);
 		}
 	} else {
@@ -1837,7 +1838,8 @@ static Json::Value SerializePlayerInventory(Client *client, bool editable)
 			continue;
 		}
 		slots.append(SerializePlayerItem(s, inst));
-		if (inst->IsClassBag() && EQ::InventoryProfile::SupportsContainers(s)) {
+		if (inst->IsClassBag() && inst->GetItem() && inst->GetItem()->BagSlots > 0 &&
+			EQ::InventoryProfile::SupportsContainers(s)) {
 			Json::Value contents(Json::arrayValue);
 			const uint8 bag_slots = inst->GetItem()->BagSlots;
 			for (uint8 i = 0; i < bag_slots && i <= EQ::invbag::SLOT_END; ++i) {
