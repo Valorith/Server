@@ -1743,6 +1743,10 @@ void Client::EnterWorld(bool TryBootup) {
 
 	const char *zone_name = ZoneName(zone_id, true);
 	if (zone_server) {
+		if (zone_server->IsSpireStopping()) {
+			TellClientZoneUnavailable();
+			return;
+		}
 		if (false == enter_world_triggered) {
 			//Drop any clients we own in other zones.
 			ZSList::Instance()->DropClient(GetLSID(), zone_server);

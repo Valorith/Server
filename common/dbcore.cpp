@@ -79,6 +79,11 @@ MySQLRequestResult DBcore::QueryDatabase(const char *query, uint32 querylen, boo
 
 	// Reconnect if we are not connected before hand.
 	if (pStatus != Connected) {
+		if (m_checked_transaction) {
+			MySQLRequestResult failed;
+			failed.SetErrorNumber(CR_SERVER_LOST);
+			return failed;
+		}
 		Open();
 	}
 
@@ -93,7 +98,7 @@ MySQLRequestResult DBcore::QueryDatabase(const char *query, uint32 querylen, boo
 		// error appears to be a disconnect error, may need to try again.
 		if (errorNumber == CR_SERVER_LOST || errorNumber == CR_SERVER_GONE_ERROR) {
 
-			if (retryOnFailureOnce) {
+			if (retryOnFailureOnce && !m_checked_transaction) {
 				LogInfo("Database Error: Lost connection, attempting to recover");
 				MySQLRequestResult requestResult = QueryDatabase(query, querylen, false);
 
@@ -179,6 +184,29 @@ MySQLRequestResult DBcore::TransactionCommit()
 void DBcore::TransactionRollback()
 {
 	QueryDatabase("ROLLBACK");
+}
+
+bool DBcore::RunInTransaction(const std::function<bool()> &write)
+{
+	LockMutex lock(m_mutex);
+	if (m_checked_transaction || !TransactionBegin().Success()) {
+		return false;
+	}
+
+	m_checked_transaction = true;
+	try {
+		if (write() && TransactionCommit().Success()) {
+			m_checked_transaction = false;
+			return true;
+		}
+	} catch (...) {
+		TransactionRollback();
+		m_checked_transaction = false;
+		throw;
+	}
+	TransactionRollback();
+	m_checked_transaction = false;
+	return false;
 }
 
 uint32 DBcore::DoEscapeString(char *tobuf, const char *frombuf, uint32 fromlen)
@@ -432,5 +460,9 @@ MySQLRequestResult DBcore::QueryDatabaseMulti(const std::string &query)
 
 mysql::PreparedStmt DBcore::Prepare(std::string query)
 {
+	LockMutex lock(m_mutex);
+	if (pStatus != Connected && !m_checked_transaction) {
+		Open();
+	}
 	return mysql::PreparedStmt(*mysql, std::move(query), m_mutex);
 }

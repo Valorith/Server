@@ -40,6 +40,12 @@ namespace EQ
 			materialInvalid = textureInvalid
 		};
 
+		// CalcMaterialFromSlot returns a byte, including for slots without a visible material.
+		constexpr bool IsValidMaterial(uint8 material)
+		{
+			return material < materialCount;
+		}
+
 		enum TintSlot : int8 {
 			tintHead = textureBegin,
 			tintChest,

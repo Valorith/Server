@@ -270,6 +270,15 @@ void Mob::CalculateNewFearpoint()
 		}
 	}
 
+	// A zone can boot with no collision map, even when a navmesh exists.
+	// Both route validation and the fallback need collision queries.
+	if (!zone->HasMap()) {
+		// NPCs skip ProcessFlee() without a waypoint. Clear low-HP fear here.
+		flee_mode = false;
+		currently_fleeing = false;
+		return;
+	}
+
 	if (RuleB(Pathing, Fear) && zone->pathing) {
 		glm::vec3 Node;
 		int flags = PathingNotDisabled ^ PathingZoneLine;

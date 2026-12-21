@@ -85,7 +85,7 @@ void QuestParserCollection::Init()
 
 void QuestParserCollection::ReloadQuests(bool reset_timers)
 {
-	if (reset_timers) {
+	if (reset_timers && zone) {
 		zone->StopAllTimers();
 	}
 

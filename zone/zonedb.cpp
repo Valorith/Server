@@ -3402,7 +3402,7 @@ bool ZoneDatabase::GetFactionIDsForNPC(
 	return true;
 }
 
-uint32 ZoneDatabase::SendCharacterCorpseToGraveyard(
+bool ZoneDatabase::SendCharacterCorpseToGraveyard(
 	uint32 corpse_id,
 	uint32 zone_id,
 	uint16 instance_id,
@@ -3412,12 +3412,14 @@ uint32 ZoneDatabase::SendCharacterCorpseToGraveyard(
 	position.x += zone->random.Real(-20, 20);
 	position.y += zone->random.Real(-20, 20);
 
-	return CharacterCorpsesRepository::SendToGraveyard(*this, corpse_id, zone_id, instance_id, position);
+	return CharacterCorpsesRepository::SendToGraveyard(
+		*this, corpse_id, zone->GetZoneID(), zone->GetInstanceID(), zone_id, instance_id, position
+	);
 }
 
-void ZoneDatabase::SendCharacterCorpseToNonInstance(uint32 corpse_id)
+bool ZoneDatabase::SendCharacterCorpseToNonInstance(uint32 corpse_id)
 {
-	CharacterCorpsesRepository::SendToNonInstance(*this, corpse_id);
+	return CharacterCorpsesRepository::SendToNonInstance(*this, corpse_id, zone->GetZoneID(), zone->GetInstanceID());
 }
 
 uint32 ZoneDatabase::GetCharacterCorpseDecayTimer(uint32 corpse_id)
@@ -3437,54 +3439,34 @@ uint32 ZoneDatabase::UpdateCharacterCorpse(
 	bool is_resurrected
 )
 {
-	auto e = CharacterCorpsesRepository::FindOne(*this, corpse_id);
+	// A cross-zone acceptance can land between FindOne and a full-row UpdateOne. A later
+	// loot/move save must never reopen that claim or replenish the separate GM reserve.
+	// Ignore saves from the source zone after the corpse has moved to another instance.
+	const auto saved = QueryDatabase(fmt::format(
+		"UPDATE `character_corpses` SET `charname` = '{}', "
+		"`x` = {}, `y` = {}, `z` = {}, `heading` = {}, `guild_consent_id` = {}, `is_locked` = {}, "
+		"`is_rezzed` = GREATEST(COALESCE(`is_rezzed`, 0), {}), `exp` = LEAST(COALESCE(`exp`, 0), {}), "
+		"`size` = {}, `level` = {}, `race` = {}, `gender` = {}, `class` = {}, `deity` = {}, "
+		"`texture` = {}, `helm_texture` = {}, `copper` = {}, `silver` = {}, `gold` = {}, `platinum` = {}, "
+		"`hair_color` = {}, `beard_color` = {}, `eye_color_1` = {}, `eye_color_2` = {}, "
+		"`hair_style` = {}, `face` = {}, `beard` = {}, `drakkin_heritage` = {}, `drakkin_details` = {}, `drakkin_tattoo` = {}, "
+		"`wc_1` = {}, `wc_2` = {}, `wc_3` = {}, `wc_4` = {}, `wc_5` = {}, "
+		"`wc_6` = {}, `wc_7` = {}, `wc_8` = {}, `wc_9` = {} "
+		"WHERE `id` = {} AND `charid` = {} AND `zone_id` = {} AND `instance_id` = {}",
+		Strings::Escape(name),
+		position.x, position.y, position.z, position.w, guild_consent_id, static_cast<int>(c.locked),
+		static_cast<int>(is_resurrected), is_resurrected ? 0 : c.exp,
+		static_cast<uint32>(c.size), c.level, c.race, c.gender, c.class_, c.deity,
+		c.texture, c.helmtexture, c.copper, c.silver, c.gold, c.plat,
+		c.haircolor, c.beardcolor, c.eyecolor1, c.eyecolor2,
+		c.hairstyle, c.face, c.beard, c.drakkin_heritage, c.drakkin_details, c.drakkin_tattoo,
+		c.item_tint.Head.Color, c.item_tint.Chest.Color, c.item_tint.Arms.Color, c.item_tint.Wrist.Color, c.item_tint.Hands.Color,
+		c.item_tint.Legs.Color, c.item_tint.Feet.Color, c.item_tint.Primary.Color, c.item_tint.Secondary.Color,
+		corpse_id, character_id, zone_id, instance_id
+	));
 
-	e.charname         = name;
-	e.zone_id          = zone_id;
-	e.instance_id      = instance_id;
-	e.charid           = character_id;
-	e.x                = position.x;
-	e.y                = position.y;
-	e.z                = position.z;
-	e.heading          = position.w;
-	e.guild_consent_id = guild_consent_id;
-	e.is_locked        = c.locked;
-	e.exp              = c.exp;
-	e.size             = c.size;
-	e.level            = c.level;
-	e.race             = c.race;
-	e.gender           = c.gender;
-	e.class_           = c.class_;
-	e.deity            = c.deity;
-	e.texture          = c.texture;
-	e.helm_texture     = c.helmtexture;
-	e.copper           = c.copper;
-	e.silver           = c.silver;
-	e.gold             = c.gold;
-	e.platinum         = c.plat;
-	e.hair_color       = c.haircolor;
-	e.beard_color      = c.beardcolor;
-	e.eye_color_1      = c.eyecolor1;
-	e.eye_color_2      = c.eyecolor2;
-	e.hair_style       = c.hairstyle;
-	e.face             = c.face;
-	e.beard            = c.beard;
-	e.drakkin_heritage = c.drakkin_heritage;
-	e.drakkin_details  = c.drakkin_details;
-	e.drakkin_tattoo   = c.drakkin_tattoo;
-	e.wc_1             = c.item_tint.Head.Color;
-	e.wc_2             = c.item_tint.Chest.Color;
-	e.wc_3             = c.item_tint.Arms.Color;
-	e.wc_4             = c.item_tint.Wrist.Color;
-	e.wc_5             = c.item_tint.Hands.Color;
-	e.wc_6             = c.item_tint.Legs.Color;
-	e.wc_7             = c.item_tint.Feet.Color;
-	e.wc_8             = c.item_tint.Primary.Color;
-	e.wc_9             = c.item_tint.Secondary.Color;
-
-	CharacterCorpsesRepository::UpdateOne(*this, e);
-
-	return corpse_id;
+	// DBcore uses CLIENT_FOUND_ROWS, so an unchanged row also counts as saved.
+	return saved.Success() && saved.RowsAffected() == 1 ? corpse_id : 0;
 }
 
 uint32 ZoneDatabase::UpdateCharacterCorpseConsent(uint32 character_id, uint32 guild_consent_id)
@@ -3492,9 +3474,9 @@ uint32 ZoneDatabase::UpdateCharacterCorpseConsent(uint32 character_id, uint32 gu
 	return CharacterCorpsesRepository::SetGuildConsentID(*this, character_id, guild_consent_id);
 }
 
-void ZoneDatabase::MarkCorpseAsResurrected(uint32 corpse_id)
+MySQLRequestResult ZoneDatabase::ClaimCorpseResurrectionXP(uint32 corpse_id, uint32 character_id, uint64 exp, bool gm_exp)
 {
-	CharacterCorpsesRepository::ResurrectCorpse(*this, corpse_id);
+	return CharacterCorpsesRepository::ClaimResurrectionXP(*this, corpse_id, character_id, exp, gm_exp);
 }
 
 uint32 ZoneDatabase::SaveCharacterCorpse(
@@ -3677,35 +3659,64 @@ Corpse* ZoneDatabase::SummonBuriedCharacterCorpses(
 	return c;
 }
 
-bool ZoneDatabase::SummonAllCharacterCorpses(
-	uint32 character_id,
-	uint32 zone_id,
-	uint16 instance_id,
-	const glm::vec4& position
-)
+int ZoneDatabase::SummonAllCharacterCorpses(Client &owner, const glm::vec4 &position)
 {
-	Corpse* c = nullptr;
-	int64 corpse_count = 0;
+	const auto character_id = owner.CharacterID();
+	const auto zone_id = zone->GetZoneID();
+	const auto instance_id = zone->GetInstanceID();
+	// Preserve local changes normally written on depop. Keep the original entities
+	// available until the database has accepted the move.
+	for (const auto &[id, corpse] : entity_list.GetCorpseList()) {
+		if (corpse->GetCharID() == character_id && !corpse->IsDepopping() && !corpse->Save()) {
+			return -1;
+		}
+	}
+	// Move only location fields. REPLACE could reopen an XP claim or recreate a deleted row.
+	// Keep the rows locked until we have a complete destination snapshot. A failed
+	// read must leave the original lootable copies and their database rows together.
+	std::vector<CharacterCorpsesRepository::CharacterCorpses> corpses;
+	uint32 moved_rows = 0;
+	bool no_rows = false;
+	const bool committed = RunInTransaction([&]() {
+		corpses.clear();
+		moved_rows = 0;
+		no_rows = false;
+		const auto moved = QueryDatabase(fmt::format(
+			"UPDATE `character_corpses` SET `zone_id` = {}, `instance_id` = {}, "
+			"`x` = {}, `y` = {}, `z` = {}, `heading` = {}, `is_buried` = 0, `was_at_graveyard` = 0 WHERE `charid` = {}",
+			zone_id, instance_id, position.x, position.y, position.z, position.w, character_id
+		), false);
+		if (!moved.Success()) {
+			return false;
+		}
+		moved_rows = moved.RowsAffected();
+		if (!moved_rows) {
+			no_rows = true;
+			return true;
+		}
+		corpses = CharacterCorpsesRepository::GetWhere(*this, fmt::format(
+			"`charid` = {} AND `zone_id` = {} AND `instance_id` = {} AND `is_buried` = 0 FOR UPDATE",
+			character_id, zone_id, instance_id
+		));
+		return corpses.size() == moved_rows;
+	});
+	if (!committed) {
+		LogError("Unable to confirm the corpse move for character [{}]", character_id);
+		return -1;
+	}
+	if (no_rows) {
+		return 0;
+	}
+	for (const auto &[id, corpse] : entity_list.GetCorpseList()) {
+		if (corpse->GetCharID() == character_id) {
+			corpse->RetireAfterMove();
+		}
+	}
+	owner.DepopAllCorpses();
 
-	auto l = CharacterCorpsesRepository::GetWhere(
-		*this,
-		fmt::format(
-			"`charid` = {}",
-			character_id
-		)
-	);
-
-	for (auto& e : l) {
-		e.zone_id          = zone_id;
-		e.instance_id      = instance_id;
-		e.x                = position.x;
-		e.y                = position.y;
-		e.z                = position.z;
-		e.heading          = position.w;
-		e.is_buried        = 0;
-		e.was_at_graveyard = 0;
-
-		c = Corpse::LoadCharacterCorpse(e, position);
+	int corpse_count = 0;
+	for (const auto &e : corpses) {
+		auto *c = Corpse::LoadCharacterCorpse(e, position);
 		if (c) {
 			entity_list.AddCorpse(c);
 			c->SetDecayTimer(RuleI(Character, CorpseDecayTime));
@@ -3716,11 +3727,7 @@ bool ZoneDatabase::SummonAllCharacterCorpses(
 		}
 	}
 
-	if (!l.empty()) {
-		CharacterCorpsesRepository::ReplaceMany(*this, l);
-	}
-
-	return corpse_count > 0;
+	return corpse_count == static_cast<int>(corpses.size()) ? corpse_count : -1;
 }
 
 int64 ZoneDatabase::CountCharacterCorpses(uint32 character_id)
@@ -3825,6 +3832,18 @@ bool ZoneDatabase::DeleteItemOffCharacterCorpse(uint32 corpse_id, uint32 slot_id
 bool ZoneDatabase::BuryCharacterCorpse(uint32 corpse_id)
 {
 	return CharacterCorpsesRepository::BuryCorpse(*this, corpse_id);
+}
+
+bool ZoneDatabase::ExpireCharacterCorpse(uint32 corpse_id, uint32 zone_id, uint16 instance_id, bool bury)
+{
+	// A summon can have moved the row while the old zone awaits World's depop message.
+	// In that case only the old in-memory copy should expire.
+	const auto result = QueryDatabase(fmt::format(
+		"{} WHERE `id` = {} AND `zone_id` = {} AND `instance_id` = {}",
+		bury ? "UPDATE `character_corpses` SET `is_buried` = 1" : "DELETE FROM `character_corpses`",
+		corpse_id, zone_id, instance_id
+	));
+	return result.Success();
 }
 
 bool ZoneDatabase::BuryAllCharacterCorpses(uint32 character_id)

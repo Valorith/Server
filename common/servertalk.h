@@ -278,6 +278,7 @@
 #define ServerOP_QSSendQuery 0x5000
 #define ServerOP_PlayerEvent 0x5100
 #define ServerOP_SendPlayerEventSettings 0x5101
+#define ServerOP_SpireZoneAdmission 0x5200 // ordered empty-zone unload handshake, World <-> zone only
 
 enum {
 	CZUpdateType_Character,
@@ -471,6 +472,13 @@ public:
 struct SPackSendQueue {
 	uint16 size;
 	uchar buffer[0];
+};
+
+struct SpireZoneAdmission_Struct {
+	enum class Phase : uint8 { Request, Approved, Occupied, Locked, Disabled, Stale, Complete };
+	uint32 zone_id;
+	char   request[36];
+	Phase  phase;
 };
 
 struct ServerZoneStateChange_Struct {
@@ -684,7 +692,11 @@ struct ZoneBoot_Struct {
 	uint32 zone;
 	uint32 instance;
 	char compile_time[25];
-	uint32 zone_wid;
+	union {
+		uint32 zone_wid;          // World to login server
+		uint32 worker_features;   // Zone to World, zero on older workers
+	};
+	static constexpr uint32 SpireZoneControl = 1u << 0;
 };
 struct ZoneShutdown_Struct {
 	uint32 zone;

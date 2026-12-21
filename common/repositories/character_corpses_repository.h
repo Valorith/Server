@@ -120,18 +120,31 @@ public:
 		return Strings::ToUnsignedInt(row[0]);
 	}
 
-	static uint32 ResurrectCorpse(Database& db, uint32 corpse_id)
+	static MySQLRequestResult ClaimResurrectionXP(
+		Database& db,
+		uint32 corpse_id,
+		uint32 character_id,
+		uint64 exp,
+		bool gm_exp
+	)
 	{
-		auto results = db.QueryDatabase(
-			fmt::format(
-				"UPDATE `{}` SET `is_rezzed` = 1 WHERE `{}` = {}",
-				TableName(),
-				PrimaryKey(),
-				corpse_id
-			)
-		);
+		// CLIENT_FOUND_ROWS counts matches, so the WHERE clause must exclude a second claim.
+		// A GM can explicitly offer the separate reserve on an already resurrected corpse.
+		// Never replay a claim after losing the reply. A committed write would then look
+		// like a zero-row match and the caller could silently skip the award.
+		if (gm_exp) {
+			return db.QueryDatabase(fmt::format(
+				"UPDATE `{}` SET `gm_exp` = 0 "
+				"WHERE `id` = {} AND `charid` = {} AND `is_rezzed` = 1 AND `gm_exp` > 0 AND `gm_exp` = {}",
+				TableName(), corpse_id, character_id, exp
+			), false);
+		}
 
-		return results.Success() ? results.RowsAffected() : 0;
+		return db.QueryDatabase(fmt::format(
+			"UPDATE `{}` SET `is_rezzed` = 1, `exp` = 0 "
+			"WHERE `id` = {} AND `charid` = {} AND COALESCE(`is_rezzed`, 0) = 0 AND COALESCE(`exp`, 0) = {}",
+			TableName(), corpse_id, character_id, exp
+		), false);
 	}
 
 	static void SendAdventureCorpsesToGraveyard(
@@ -155,17 +168,20 @@ public:
 		);
 	}
 
-	static int SendToGraveyard(
+	static bool SendToGraveyard(
 		Database& db,
 		uint32 corpse_id,
+		uint32 source_zone_id,
+		uint16 source_instance_id,
 		uint32 zone_id,
 		uint16 instance_id,
 		const glm::vec4& position
 	)
 	{
-		db.QueryDatabase(
+		const auto moved = db.QueryDatabase(
 			fmt::format(
-				"UPDATE `{}` SET `zone_id` = {}, `instance_id` = {}, `x` = {:.2f}, `y` = {:.2f}, `z` = {:.2f}, `heading` = {:.2f}, `was_at_graveyard` = 1 WHERE `{}` = {}",
+				"UPDATE `{}` SET `zone_id` = {}, `instance_id` = {}, `x` = {:.2f}, `y` = {:.2f}, `z` = {:.2f}, `heading` = {:.2f}, `was_at_graveyard` = 1 "
+				"WHERE `{}` = {} AND `zone_id` = {} AND `instance_id` = {}",
 				TableName(),
 				zone_id,
 				instance_id,
@@ -174,23 +190,28 @@ public:
 				position.z,
 				position.w,
 				PrimaryKey(),
-				corpse_id
+				corpse_id,
+				source_zone_id,
+				source_instance_id
 			)
 		);
 
-		return corpse_id;
+		return moved.Success() && moved.RowsAffected() == 1;
 	}
 
-	static void SendToNonInstance(Database& db, uint32 corpse_id)
+	static bool SendToNonInstance(Database& db, uint32 corpse_id, uint32 zone_id, uint16 instance_id)
 	{
-		db.QueryDatabase(
+		const auto moved = db.QueryDatabase(
 			fmt::format(
-				"UPDATE `{}` SET `instance_id` = 0 WHERE `{}` = {}",
+				"UPDATE `{}` SET `instance_id` = 0 WHERE `{}` = {} AND `zone_id` = {} AND `instance_id` = {}",
 				TableName(),
 				PrimaryKey(),
-				corpse_id
+				corpse_id,
+				zone_id,
+				instance_id
 			)
 		);
+		return moved.Success() && moved.RowsAffected() == 1;
 	}
 
 	static uint32 SetGuildConsentID(Database& db, uint32 character_id, uint32 guild_consent_id)
@@ -215,23 +236,13 @@ public:
 		const glm::vec4& position
 	)
 	{
-		auto corpse = FindOne(db, corpse_id);
-
-		if (corpse.id == 0) {
-			return 0;
-		}
-
-		corpse.is_buried		= 0;
-		corpse.zone_id			= zone_id;
-		corpse.instance_id		= instance_id;
-		corpse.x				= position.x;
-		corpse.y				= position.y;
-		corpse.z				= position.z;
-		corpse.heading			= position.w;
-		corpse.time_of_death	= time(nullptr);
-		corpse.was_at_graveyard = 0;
-
-		return UpdateOne(db, corpse);
+		// Move only the corpse. A full-row update could overwrite a concurrent XP claim.
+		const auto results = db.QueryDatabase(fmt::format(
+			"UPDATE `{}` SET `is_buried` = 0, `was_at_graveyard` = 0, `zone_id` = {}, `instance_id` = {}, "
+			"`x` = {}, `y` = {}, `z` = {}, `heading` = {}, `time_of_death` = FROM_UNIXTIME({}) WHERE `id` = {}",
+			TableName(), zone_id, instance_id, position.x, position.y, position.z, position.w, time(nullptr), corpse_id
+		));
+		return results.Success() ? results.RowsAffected() : 0;
 	}
 
 	static int UpdateEntityVariables(Database& db, uint32 corpse_id, const std::string& json_string)

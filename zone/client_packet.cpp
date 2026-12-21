@@ -13843,23 +13843,32 @@ void Client::Handle_OP_RezzAnswer(const EQApplicationPacket *app)
 	);
 
 
-	OPRezzAnswer(r->action, r->spellid, r->zone_id, r->instance_id, r->x, r->y, r->z);
+	const auto corpse_id = PendingRezzDBID;
+	const auto spell_id = PendingRezzSpellID;
+	if (!IsValidSpell(spell_id) || PendingRezzXP < 0) {
+		ClearPendingRezz();
+		return;
+	}
+	const bool complete_corpse = OPRezzAnswer(r->action, spell_id, r->zone_id, r->instance_id, r->x, r->y, r->z);
 
 	if (r->action == ResurrectionActions::Accept) {
 		if (PlayerEventLogs::Instance()->IsEventEnabled(PlayerEvent::REZ_ACCEPTED)) {
 			auto e = PlayerEvent::ResurrectAcceptEvent{
 				.resurrecter_name = r->rezzer_name,
-				.spell_name = spells[r->spellid].name,
-				.spell_id = r->spellid,
+				.spell_name = spells[spell_id].name,
+				.spell_id = spell_id,
 			};
 			RecordPlayerEventLog(PlayerEvent::REZ_ACCEPTED, e);
 		}
 
+		if (!complete_corpse) {
+			return;
+		}
+
 		EQApplicationPacket* outapp = app->Copy();
-		// Send the OP_RezzComplete to the world server. This finds it's way to the zone that
-		// the rezzed corpse is in to mark the corpse as rezzed.
+		// Only the zone holding this specific corpse should finalize it.
 		outapp->SetOpcode(OP_RezzComplete);
-		worldserver.RezzPlayer(outapp, 0, 0, OP_RezzComplete);
+		worldserver.RezzPlayer(outapp, 0, corpse_id, OP_RezzComplete);
 		safe_delete(outapp);
 	}
 }

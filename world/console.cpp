@@ -31,6 +31,7 @@
 #include "world/eqemu_api_world_data_service.h"
 #include "world/login_server_list.h"
 #include "world/login_server.h"
+#include "world/spire_zone_start.h"
 #include "world/ucs.h"
 #include "world/world_config.h"
 #include "world/world_console_connection.h"
@@ -86,6 +87,11 @@ void ConsoleNull(
 {
 }
 
+static bool CanStartSpireZone(EQ::Net::ConsoleServerConnection *connection)
+{
+	return RuleB(Zone, EnableSpireLivePositions) && RuleB(Zone, EnableSpireLiveActions) &&
+		connection->IsLocalAdmin();
+}
 
 /**
  * @param connection
@@ -120,6 +126,13 @@ void ConsoleApi(
 
 	// Safe to call now that args[0] is known to exist
 	EQEmuApiWorldDataService::get(response, args);
+
+	if (method == "get_zone_list" && CanStartSpireZone(connection)) {
+		root["spire_zone_start"] = true;
+		if (Spire::SupportsZoneControl(*ZSList::Instance())) {
+			root["spire_zone_control"] = true;
+		}
+	}
 
 	root["execution_time"] = std::to_string(timer.elapsed());
 	root["method"]         = method;
@@ -889,6 +902,28 @@ static uint16 SupportZonePort(ZoneServer *zone_server)
 		return 0;
 	}
 	return zone_server->GetCPort();
+}
+
+static void ConsoleSpireZoneStart(
+	EQ::Net::ConsoleServerConnection *connection,
+	const std::string &,
+	const std::vector<std::string> &args
+)
+{
+	const bool tracked = args.size() == 2 && args[1] == "tracked";
+	const auto id = args.size() == 1 || tracked ? Spire::ParseBaseZone(args.front()) : uint16_t{0};
+	const char *status = "disabled";
+	std::string token;
+	if (CanStartSpireZone(connection)) {
+		status = id && ZoneStore::Instance()->GetZone(id, 0)
+			? Spire::StartBaseZone(*ZSList::Instance(), id, SupportZonePort, tracked ? &token : nullptr)
+			: "invalid";
+	}
+	if (!token.empty()) {
+		connection->SendLine(fmt::format(R"({{"zone":{},"status":"{}","token":"{}"}})", id, status, token));
+		return;
+	}
+	connection->SendLine(fmt::format("{{\"zone\":{},\"status\":\"{}\"}}", id, status));
 }
 
 static void SendSupportMoveResult(EQ::Net::ConsoleServerConnection *connection, const char *status, uint16 port = 0)
@@ -2269,6 +2304,7 @@ void RegisterConsoleFunctions(std::unique_ptr<EQ::Net::ConsoleServer>& console)
 	console->RegisterCall("reloadzonequests", 200, "reloadzonequests [zone_short_name]", std::bind(ConsoleReloadZoneQuests, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
 	console->RegisterCall("setpass", 200, "setpass [account_name] [new_password]", std::bind(ConsoleSetPass, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
 	console->RegisterCall("signalcharbyname", 50, "signalcharbyname charname ID", std::bind(ConsoleSignalCharByName, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
+	console->RegisterCall("spirezonestart", 200, "spirezonestart [zone id]", ConsoleSpireZoneStart);
 	console->RegisterCall("supportchat", 200, "supportchat", ConsoleSupportChat);
 	console->RegisterCall("supportfeatures", 200, "supportfeatures", ConsoleSupportFeatures);
 	console->RegisterCall("supportmove", 200, "supportmove [character] [account] [corpse or 0] [source zone] [source instance] [destination] [instance x y z heading]", ConsoleSupportMove);

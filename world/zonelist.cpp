@@ -86,11 +86,13 @@ void ZSList::Remove(const std::string &uuid)
 			auto port = (*iter)->GetCPort();
 			(*iter)->CheckToClearTraderAndBuyerTables();
 
+			auto departing = std::move(*iter);
 			zone_server_list.erase(iter);
 
 			if (port != 0) {
 				m_ports_free.push_back(port);
 			}
+			departing->ResumeSpireTransfers();
 			return;
 		}
 		iter++;
@@ -613,7 +615,6 @@ void ZSList::NextGroupIDs(uint32 &start, uint32 &end) {
 
 void ZSList::SOPZoneBootup(const char* adminname, uint32 ZoneServerID, const char* zonename, bool iMakeStatic) {
 	ZoneServer* zs = 0;
-	ZoneServer* zs2 = 0;
 	uint32 zoneid;
 	if (!(zoneid = ZoneID(zonename))) {
 		SendEmoteMessage(
@@ -647,23 +648,28 @@ void ZSList::SOPZoneBootup(const char* adminname, uint32 ZoneServerID, const cha
 				Chat::White,
 				"Error: SOP_ZoneBootup: Zoneserver not found."
 			);
+		} else if (auto *assigned = FindByZoneID(zoneid)) {
+			// TriggerBootup reserves the base ID before SetZone supplies a
+			// name. A GM request must honor that pending assignment too.
+			SendEmoteMessage(
+				adminname,
+				0,
+				AccountStatus::Player,
+				Chat::White,
+				fmt::format(
+					"Error: SOP_ZoneBootup: Zone '{}' already being hosted by Zoneserver ID {}.",
+					zonename,
+					assigned->GetID()
+				).c_str()
+			);
+		} else if (!zs->IsConnected() || !zs->GetCompileTime()[0] || zs->IsBootingUp() ||
+			zs->GetZoneID() || zs->GetInstanceID() || zs->NumPlayers()) {
+			SendEmoteMessage(
+				adminname, 0, AccountStatus::Player, Chat::White,
+				"Error: SOP_ZoneBootup: Zoneserver is not idle."
+			);
 		} else {
-			zs2 = FindByName(zonename);
-			if (zs2 != 0)
-				SendEmoteMessage(
-					adminname,
-					0,
-					AccountStatus::Player,
-					Chat::White,
-					fmt::format(
-						"Error: SOP_ZoneBootup: Zone '{}' already being hosted by Zoneserver ID {}.",
-						zonename,
-						zs2->GetID()
-					).c_str()
-				);
-			else {
-				zs->TriggerBootup(zoneid, 0, adminname, iMakeStatic);
-			}
+			zs->TriggerBootup(zoneid, 0, adminname, iMakeStatic);
 		}
 	}
 }

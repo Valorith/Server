@@ -567,6 +567,19 @@ public:
 
 	bool AutoAttackEnabled() const { return auto_attack; }
 	bool AutoFireEnabled() const { return auto_fire; }
+	// The attack timer advances even on failed range checks. A swing
+	// starts its animation in the same zone tick as a successful attempt.
+	bool HasActiveMeleeSwing()
+	{
+		if (!auto_attack || !GetTarget() || aa_los_them_mob != GetTarget() || !los_status || !los_status_facing) {
+			return false;
+		}
+		const auto swing = attack_anim_timer.GetStartTime();
+		return (attack_timer.Enabled() && attack_timer.GetStartTime() == swing && attack_timer.GetRemainingTime()) ||
+			(attack_dw_timer.Enabled() && attack_dw_timer.GetStartTime() == swing && attack_dw_timer.GetRemainingTime());
+	}
+	uint16 CastingTargetID() const { return casting_spell_targetid; }
+	const auto &GetProjectileAttacks() const { return ProjectileAtk; }
 
 	bool ChangeFirstName(const std::string in_firstname,const std::string gmname);
 	bool ChangeFirstName(const std::string in_firstname);
@@ -1778,8 +1791,17 @@ public:
 	bool RemoveRespawnOption(std::string option_name);
 	bool RemoveRespawnOption(uint8 position);
 	void ClearRespawnOptions() { respawn_options.clear(); }
-	void SetPendingRezzData(int XP, uint32 DBID, uint16 SpellID, const char *CorpseName) { PendingRezzXP = XP; PendingRezzDBID = DBID; PendingRezzSpellID = SpellID; PendingRezzCorpseName = CorpseName; }
+	void SetPendingRezzData(int64 XP, uint32 DBID, uint16 SpellID, bool gm_exp = false)
+	{
+		PendingRezzXP      = XP;
+		PendingRezzDBID    = DBID;
+		PendingRezzSpellID = SpellID;
+		PendingRezzGMXP    = gm_exp;
+		PendingRezzLootID  = 0;
+	}
+	void ClearPendingRezz() { SetPendingRezzData(-1, 0, 0); }
 	bool IsRezzPending() { return PendingRezzSpellID > 0; }
+	bool DeferLootedCorpseDeletion(Corpse &corpse);
 	void ClearHover();
 	inline bool IsBlockedBuff(int32 SpellID) { return PlayerBlockedBuffs.find(SpellID) != PlayerBlockedBuffs.end(); }
 	inline bool IsBlockedPetBuff(int32 SpellID) { return PetBlockedBuffs.find(SpellID) != PetBlockedBuffs.end(); }
@@ -2068,7 +2090,7 @@ private:
 	eqFilterMode ClientFilters[_FilterCount];
 	int32 HandlePacket(const EQApplicationPacket *app);
 	void OPTGB(const EQApplicationPacket *app);
-	void OPRezzAnswer(uint32 Action, uint32 SpellID, uint16 ZoneID, uint16 InstanceID, float x, float y, float z);
+	bool OPRezzAnswer(uint32 Action, uint32 SpellID, uint16 ZoneID, uint16 InstanceID, float x, float y, float z);
 	void OPMemorizeSpell(const EQApplicationPacket *app);
 	void OPMoveCoin(const EQApplicationPacket* app);
 	void MoveItemCharges(EQ::ItemInstance &from, int16 to_slot, uint8 type);
@@ -2411,10 +2433,12 @@ private:
 
 	uint8 HideCorpseMode;
 	bool PendingGuildInvitation;
-	int PendingRezzXP;
+	int64 PendingRezzXP;
 	uint32 PendingRezzDBID;
-	uint16 PendingRezzSpellID; // Only used for resurrect while hovering.
-	std::string PendingRezzCorpseName; // Only used for resurrect while hovering.
+	uint16 PendingRezzSpellID;
+	bool PendingRezzGMXP = false;
+	uint16 PendingRezzLootID = 0;
+	void FinishPendingRezzLoot();
 
 	std::set<uint32> PlayerBlockedBuffs;
 	std::set<uint32> PetBlockedBuffs;

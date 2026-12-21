@@ -101,12 +101,19 @@ public:
 	bool IsCorpse() const { return true; }
 	bool IsPlayerCorpse() const { return m_is_player_corpse; }
 	bool IsNPCCorpse() const { return !m_is_player_corpse; }
+	bool IsDepopping() const { return m_player_corpse_depop; }
 	bool IsBecomeNPCCorpse() const { return m_become_npc; }
 	virtual void DepopNPCCorpse();
 	virtual void DepopPlayerCorpse();
 	bool Process();
 	bool Save();
 	bool MoveForSupport(uint32 destination, uint16 instance, const glm::vec4 &position, bool world_spawn);
+	void RetireAfterMove()
+	{
+		// Prevent the destructor from saving the old position over a completed move.
+		m_corpse_db_id = 0;
+		m_player_corpse_depop = true;
+	}
 
 	uint32 GetCharID() { return m_character_id; }
 

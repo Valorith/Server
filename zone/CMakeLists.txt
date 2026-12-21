@@ -190,6 +190,7 @@ set(zone_headers
     lua_spell.h
     lua_stat_bonuses.h
     lua_zone.h
+    live_positions.h
     map.h
     masterentity.h
     merc.h
@@ -215,11 +216,13 @@ set(zone_headers
     questmgr.h
     raids.h
     raycast_mesh.h
+    resurrection_xp.h
 	reward_selection.h
     shared_task_zone_messaging.h
     sidecar_api/sidecar_api.h
     spawn2.h
     spawngroup.h
+    spire_zone_control.h
     string_ids.h
     task_client_state.h
     task_manager.h

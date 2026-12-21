@@ -31,6 +31,7 @@
 #include "zone/petitions.h"
 #include "zone/quest_parser_collection.h"
 #include "zone/raids.h"
+#include "zone/resurrection_xp.h"
 #include "zone/string_ids.h"
 #include "zone/water_map.h"
 #include "zone/worldserver.h"
@@ -47,9 +48,25 @@ extern uint32 numclients;
 
 Entity::Entity()
 {
-	id              = 0;
-	initial_id      = 0;
-	spawn_timestamp = time(nullptr);
+	id               = 0;
+	initial_id       = 0;
+	live_incarnation = 0;
+	spawn_timestamp  = time(nullptr);
+}
+
+// Only the zone event loop observes Live entities. Allocate an identifier
+// on first observation, never from the spawn, movement or depop paths.
+// An address, entity ID and second-resolution timestamp can all be reused.
+uint32 Entity::GetLiveIncarnation()
+{
+	static uint32 next = 0;
+	if (!live_incarnation) {
+		if (++next == 0) {
+			++next;
+		}
+		live_incarnation = next;
+	}
+	return live_incarnation;
 }
 
 Entity::~Entity()
@@ -457,6 +474,15 @@ void EntityList::CorpseProcess()
 	}
 }
 
+namespace {
+struct MobIdleState {
+	uint32 previous_clients = 0;
+	Timer  settle_timer;
+};
+
+MobIdleState mob_idle;
+}
+
 void EntityList::MobProcess()
 {
 	bool mob_dead;
@@ -468,13 +494,10 @@ void EntityList::MobProcess()
 
 		size_t sz = mob_list.size();
 
-		static int   old_client_count  = 0;
-		static Timer *mob_settle_timer = new Timer();
-
 		if (zone->IsIdleWhenEmpty()) {
 			if (
 				numclients == 0 &&
-				old_client_count > 0 &&
+				mob_idle.previous_clients > 0 &&
 				zone->GetSecondsBeforeIdle() > 0
 			) {
 				LogInfo(
@@ -482,10 +505,10 @@ void EntityList::MobProcess()
 					zone->GetSecondsBeforeIdle(),
 					zone->GetSecondsBeforeIdle() != 1 ? "s" : ""
 				);
-				mob_settle_timer->Start(zone->GetSecondsBeforeIdle() * 1000);
+				mob_idle.settle_timer.Start(zone->GetSecondsBeforeIdle() * 1000);
 			}
 
-			if (numclients == 0 && mob_settle_timer->Check()) {
+			if (numclients == 0 && mob_idle.settle_timer.Check()) {
 				LogInfo(
 					"Zone has gone idle after [{}] second{}.",
 					zone->GetSecondsBeforeIdle(),
@@ -494,18 +517,18 @@ void EntityList::MobProcess()
 
 				CheckToClearTraderAndBuyerTables();
 
-				mob_settle_timer->Disable();
+				mob_idle.settle_timer.Disable();
 			}
 
 			// Disable settle timer if someone zones into empty zone
-			if (numclients > 0 || mob_settle_timer->Check()) {
-				if (mob_settle_timer->Enabled()) {
+			if (numclients > 0 || mob_idle.settle_timer.Check()) {
+				if (mob_idle.settle_timer.Enabled()) {
 					LogInfo("Zone is no longer scheduled to go idle.");
-					mob_settle_timer->Disable();
+					mob_idle.settle_timer.Disable();
 				}
 			}
 
-			old_client_count = numclients;
+			mob_idle.previous_clients = numclients;
 
 			Spawn2* s2 = mob->CastToNPC()->respawn2;
 
@@ -514,9 +537,9 @@ void EntityList::MobProcess()
 			//	-- the entity's spawn2 point is marked as path_while_zone_idle
 			//	-- the zone is newly empty and we're allowing mobs to settle
 			if (
-				numclients > 0 || zone->quest_idle_override ||
+				numclients > 0 || zone->ProcessMobsWhileEmpty() ||
 				(mob && s2 && s2->PathWhenZoneIdle()) ||
-				mob_settle_timer->Enabled()
+				mob_idle.settle_timer.Enabled()
 			) {
 				mob_dead = !mob->Process();
 			} else {
@@ -2113,20 +2136,30 @@ void EntityList::RemoveCorpseByDBID(uint32 dbid)
 	}
 }
 
-int EntityList::RezzAllCorpsesByCharID(uint32 charid)
+bool EntityList::RezzAllCorpsesByCharID(uint32 charid, uint64 &restored)
 {
-	int RezzExp = 0;
-
-	auto it = corpse_list.begin();
-	while (it != corpse_list.end()) {
-		if (it->second->GetCharID() == charid) {
-			RezzExp += it->second->GetRezExp();
-			it->second->IsRezzed(true);
-			it->second->CompleteResurrection();
+	bool complete = true;
+	restored = 0;
+	for (const auto &[id, corpse] : corpse_list) {
+		if (corpse->GetCharID() != charid || corpse->IsDepopping() || corpse->IsRezzed()) {
+			continue;
 		}
-		++it;
+		// The snapshot loaded while summoning can predate a claim in the source zone.
+		const auto claim = ResurrectionXP::Claim(
+			database, corpse->GetCorpseDBID(), charid, corpse->GetRezExp(), 100, false, false
+		);
+		if (claim.status != ResurrectionXP::Status::Claimed) {
+			if (claim.status == ResurrectionXP::Status::Error) {
+				LogError("Unconfirmed mass resurrection XP claim for character [{}], corpse [{}]. No award applied.",
+					charid, corpse->GetCorpseDBID());
+			}
+			complete = false;
+			continue;
+		}
+		restored += claim.experience;
+		corpse->CompleteResurrection();
 	}
-	return RezzExp;
+	return complete;
 }
 
 Group *EntityList::GetGroupByMob(Mob *mob)
@@ -3118,6 +3151,9 @@ void EntityList::Clear()
 	entity_list.RemoveAllObjects();
 	entity_list.RemoveAllRaids();
 	entity_list.RemoveAllLocalities();
+
+	// The worker can boot another zone, including the same zone again.
+	mob_idle = {};
 }
 
 void EntityList::UpdateWho(bool iSendFullUpdate)

@@ -489,6 +489,7 @@ public:
 	/* Corpses  */
 	bool BuryAllCharacterCorpses(uint32 character_id);
 	bool BuryCharacterCorpse(uint32 corpse_id);
+	bool ExpireCharacterCorpse(uint32 corpse_id, uint32 zone_id, uint16 instance_id, bool bury);
 	int64 CountCharacterCorpses(uint32 character_id);
 	int64 CountCharacterCorpsesByZoneID(uint32 character_id, uint32 zone_id);
 	bool DeleteCharacterCorpse(uint32 corpse_id);
@@ -502,12 +503,12 @@ public:
 	uint32 GetFirstCorpseID(uint32 character_id);
 	Corpse* LoadCharacterCorpse(uint32 corpse_id, bool require_local_location = false);
 	bool LoadCharacterCorpses(uint32 zone_id, uint16 instance_id);
-	void MarkCorpseAsResurrected(uint32 corpse_id);
+	MySQLRequestResult ClaimCorpseResurrectionXP(uint32 corpse_id, uint32 character_id, uint64 exp, bool gm_exp = false);
 	uint32 SaveCharacterCorpse(uint32 character_id, const std::string& name, uint32 zone_id, uint16 instance_id, const CharacterCorpseEntry& c, const glm::vec4& position, uint32 guild_consent_id);
-	uint32 SendCharacterCorpseToGraveyard(uint32 corpse_id, uint32 zone_id, uint16 instance_id, glm::vec4& position);
-	void SendCharacterCorpseToNonInstance(uint32 corpse_id);
+	bool SendCharacterCorpseToGraveyard(uint32 corpse_id, uint32 zone_id, uint16 instance_id, glm::vec4& position);
+	bool SendCharacterCorpseToNonInstance(uint32 corpse_id);
 	Corpse* SummonBuriedCharacterCorpses(uint32 character_id, uint32 zone_id, uint16 instance_id, const glm::vec4& position);
-	bool SummonAllCharacterCorpses(uint32 character_id, uint32 zone_id, uint16 instance_id, const glm::vec4& position);
+	int SummonAllCharacterCorpses(Client &owner, const glm::vec4 &position);
 	bool UnburyCharacterCorpse(uint32 corpse_id, uint32 zone_id, uint16 instance_id, const glm::vec4& position);
 	uint32 UpdateCharacterCorpse(uint32 corpse_id, uint32 character_id, const std::string& name, uint32 zone_id, uint16 instance_id, const CharacterCorpseEntry& c, const glm::vec4& position, uint32 guild_consent_id, bool is_resurrected = false);
 	uint32 UpdateCharacterCorpseConsent(uint32 character_id, uint32 guild_consent_id);

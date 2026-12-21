@@ -1,6 +1,27 @@
 #include "zone_event_scheduler.h"
+#include "zone/zone.h"
 
 #include <ctime>
+
+static void ApplyScheduledRule(const ServerScheduledEventsRepository::ServerScheduledEvents &event)
+{
+	const auto params = Strings::Split(event.event_data, '=');
+	if (params.size() < 2 || params[0].empty() || params[1].empty()) {
+		return;
+	}
+	LogScheduler(
+		"Activating Event [{}] scheduled rule change, setting rule [{}] to [{}]",
+		event.description, params[0], params[1]
+	);
+	RuleManager::Instance()->SetRule(params[0], params[1], nullptr, false, true);
+}
+
+void ZoneEventScheduler::ReapplyActiveRules()
+{
+	// A fresh ruleset replaces runtime changes. The normal scheduler
+	// deliberately skips events it considers already active.
+	ForEachActiveOnBoot(ServerEvents::EVENT_TYPE_RULE_CHANGE, ApplyScheduledRule);
+}
 
 void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_service)
 {
@@ -26,8 +47,10 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 		// the scheduler can properly end events if we set a new end date
 		SyncEventDataWithActiveEvents();
 
-		// active events
-		for (auto &e: m_active_events) {
+		// Finish reading each event before removing it. Several events can
+		// expire in one poll, including a hotzone restored on a reused worker.
+		bool reapply_events = false;
+		std::erase_if(m_active_events, [&](auto &e) {
 			LogSchedulerDetail("Looping active event [{}]", e.description);
 
 			// if event becomes no longer active
@@ -38,7 +61,7 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 					if (Strings::SearchDelim(e.event_data, zone->GetShortName()) != std::string::npos) {
 						zone->SetIsHotzone(false);
 					}
-					RemoveActiveEvent(e);
+					return true;
 				}
 
 				if (e.event_type == ServerEvents::EVENT_TYPE_RULE_CHANGE) {
@@ -47,7 +70,7 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 
 					// force active events clear and reapply all active events because we reset the entire state
 					// ideally if we could revert only the state of which was originally set we would only remove one active event
-					m_active_events.clear();
+					reapply_events = true;
 				}
 
 				if (e.event_type == ServerEvents::EVENT_TYPE_CONTENT_FLAG_CHANGE) {
@@ -59,9 +82,13 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 
 					// force active events clear and reapply all active events because we reset the entire state
 					// ideally if we could revert only the state of which was originally set we would only remove one active event
-					m_active_events.clear();
+					reapply_events = true;
 				}
 			}
+			return false;
+		});
+		if (reapply_events) {
+			m_active_events.clear();
 		}
 
 		// check for active
@@ -93,18 +120,7 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 				}
 
 				if (e.event_type == ServerEvents::EVENT_TYPE_RULE_CHANGE) {
-					auto params     = Strings::Split(e.event_data, '=');
-					auto rule_key   = params[0];
-					auto rule_value = params[1];
-					if (!rule_key.empty() && !rule_value.empty()) {
-						LogScheduler(
-							"Activating Event [{}] scheduled rule change, setting rule [{}] to [{}]",
-							e.description,
-							rule_key,
-							rule_value
-						);
-						RuleManager::Instance()->SetRule(rule_key, rule_value, nullptr, false, true);
-					}
+					ApplyScheduledRule(e);
 					m_active_events.push_back(e);
 				}
 

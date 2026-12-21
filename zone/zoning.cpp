@@ -695,7 +695,11 @@ void Client::ProcessMovePC(uint32 zoneID, uint32 instance_id, float x, float y, 
 	if(zoneID == 0)
 		zoneID = zone->GetZoneID();
 
-	if(zoneID == zone->GetZoneID() && instance_id == zone->GetInstanceID()) {
+	// A GM summon targeting the explicit base shard (-1) is still local
+	// to instance zero. Preserve the pet and AI handling before ZonePC
+	// translates that sentinel after routing.
+	if (zoneID == zone->GetZoneID() && (instance_id == zone->GetInstanceID() ||
+		(zm == GMSummon && instance_id == UINT32_MAX && !zone->GetInstanceID()))) {
 		// TODO: Determine if this condition is necessary.
 		if(IsAIControlled()) {
 			GMMove(x, y, z);

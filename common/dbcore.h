@@ -5,6 +5,7 @@
 #include "common/types.h"
 
 #include "mysql.h"
+#include <functional>
 #include <mutex>
 
 #define CR_SERVER_GONE_ERROR    2006
@@ -27,6 +28,9 @@ public:
 	MySQLRequestResult TransactionBegin();
 	MySQLRequestResult TransactionCommit();
 	void TransactionRollback();
+	// Holds the shared connection for the whole callback. A failed statement
+	// must never be replayed on a new connection outside the transaction.
+	bool RunInTransaction(const std::function<bool()> &write);
 	std::string Escape(const std::string& s);
 	uint32 DoEscapeString(char *tobuf, const char *frombuf, uint32 fromlen);
 	void ping();
@@ -68,6 +72,7 @@ private:
 	bool    mysqlOwner;
 	Mutex   *m_mutex;
 	eStatus pStatus;
+	bool    m_checked_transaction = false;
 
 	std::mutex m_query_lock{};
 
