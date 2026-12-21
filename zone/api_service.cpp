@@ -2304,6 +2304,7 @@ struct LiveSlotInfo {
 	bool is_bag_slot = false;
 	int16 parent_slot = EQ::invslot::SLOT_INVALID;
 	uint8 bag_size = 0;
+	const EQ::ItemData *bag_item = nullptr;
 };
 
 static LiveSlotInfo ResolveLivePlayerSlot(Client *client, int16 slot_id)
@@ -2335,6 +2336,7 @@ static LiveSlotInfo ResolveLivePlayerSlot(Client *client, int16 slot_id)
 		info.is_bag_slot = true;
 		info.parent_slot = parent;
 		info.bag_size = bag->GetItem()->BagSize;
+		info.bag_item = bag->GetItem();
 		return info;
 	}
 	if (EQ::ValueWithin(slot_id, EQ::invbag::CURSOR_BAG_BEGIN, EQ::invbag::CURSOR_BAG_END)) {
@@ -2347,6 +2349,7 @@ static LiveSlotInfo ResolveLivePlayerSlot(Client *client, int16 slot_id)
 		info.is_bag_slot = true;
 		info.parent_slot = EQ::invslot::slotCursor;
 		info.bag_size = bag->GetItem()->BagSize;
+		info.bag_item = bag->GetItem();
 		return info;
 	}
 	return info;
@@ -2640,14 +2643,20 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 		if (to_info.is_equipment && !CanEquipLiveItem(client, src->GetItem(), to_slot, opposing_for(to_slot))) {
 			return result("invalid_slot");
 		}
-		if (to_info.is_bag_slot && !Spire::CanPlaceInContainer(src->IsClassBag(), src->GetItem()->Size, to_info.bag_size)) {
+		if (to_info.is_bag_slot && (
+			!Spire::CanPlaceInContainer(src->IsClassBag(), src->GetItem()->Size, to_info.bag_size) ||
+			!EQ::InventoryProfile::CanItemFitInContainer(src->GetItem(), to_info.bag_item)
+		)) {
 			return result("invalid_slot");
 		}
 		if (dst && dst->GetItem()) {
 			if (from_info.is_equipment && !CanEquipLiveItem(client, dst->GetItem(), from_slot, opposing_for(from_slot))) {
 				return result("invalid_slot");
 			}
-			if (from_info.is_bag_slot && !Spire::CanPlaceInContainer(dst->IsClassBag(), dst->GetItem()->Size, from_info.bag_size)) {
+			if (from_info.is_bag_slot && (
+				!Spire::CanPlaceInContainer(dst->IsClassBag(), dst->GetItem()->Size, from_info.bag_size) ||
+				!EQ::InventoryProfile::CanItemFitInContainer(dst->GetItem(), from_info.bag_item)
+			)) {
 				return result("invalid_slot");
 			}
 		}
@@ -2794,7 +2803,10 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 				return result("invalid_slot");
 			}
 		}
-		if (slot_info.is_bag_slot && !Spire::CanPlaceInContainer(item_data->IsClassBag(), item_data->Size, slot_info.bag_size)) {
+		if (slot_info.is_bag_slot && (
+			!Spire::CanPlaceInContainer(item_data->IsClassBag(), item_data->Size, slot_info.bag_size) ||
+			!EQ::InventoryProfile::CanItemFitInContainer(item_data, slot_info.bag_item)
+		)) {
 			return result("invalid_slot");
 		}
 		if (HasLoreConflictExcludingSlot(client, item_data, slot_id)) {
