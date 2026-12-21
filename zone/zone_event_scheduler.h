@@ -7,6 +7,7 @@
 class ZoneEventScheduler : public ServerEventScheduler {
 public:
 	void Process(Zone *zone, WorldContentService *content_service);
+	void ReapplyActiveRules();
 	void SyncEventDataWithActiveEvents();
 
 	static ZoneEventScheduler* Instance()

@@ -474,6 +474,15 @@ void EntityList::CorpseProcess()
 	}
 }
 
+namespace {
+struct MobIdleState {
+	uint32 previous_clients = 0;
+	Timer  settle_timer;
+};
+
+MobIdleState mob_idle;
+}
+
 void EntityList::MobProcess()
 {
 	bool mob_dead;
@@ -485,13 +494,10 @@ void EntityList::MobProcess()
 
 		size_t sz = mob_list.size();
 
-		static int   old_client_count  = 0;
-		static Timer *mob_settle_timer = new Timer();
-
 		if (zone->IsIdleWhenEmpty()) {
 			if (
 				numclients == 0 &&
-				old_client_count > 0 &&
+				mob_idle.previous_clients > 0 &&
 				zone->GetSecondsBeforeIdle() > 0
 			) {
 				LogInfo(
@@ -499,10 +505,10 @@ void EntityList::MobProcess()
 					zone->GetSecondsBeforeIdle(),
 					zone->GetSecondsBeforeIdle() != 1 ? "s" : ""
 				);
-				mob_settle_timer->Start(zone->GetSecondsBeforeIdle() * 1000);
+				mob_idle.settle_timer.Start(zone->GetSecondsBeforeIdle() * 1000);
 			}
 
-			if (numclients == 0 && mob_settle_timer->Check()) {
+			if (numclients == 0 && mob_idle.settle_timer.Check()) {
 				LogInfo(
 					"Zone has gone idle after [{}] second{}.",
 					zone->GetSecondsBeforeIdle(),
@@ -511,18 +517,18 @@ void EntityList::MobProcess()
 
 				CheckToClearTraderAndBuyerTables();
 
-				mob_settle_timer->Disable();
+				mob_idle.settle_timer.Disable();
 			}
 
 			// Disable settle timer if someone zones into empty zone
-			if (numclients > 0 || mob_settle_timer->Check()) {
-				if (mob_settle_timer->Enabled()) {
+			if (numclients > 0 || mob_idle.settle_timer.Check()) {
+				if (mob_idle.settle_timer.Enabled()) {
 					LogInfo("Zone is no longer scheduled to go idle.");
-					mob_settle_timer->Disable();
+					mob_idle.settle_timer.Disable();
 				}
 			}
 
-			old_client_count = numclients;
+			mob_idle.previous_clients = numclients;
 
 			Spawn2* s2 = mob->CastToNPC()->respawn2;
 
@@ -533,7 +539,7 @@ void EntityList::MobProcess()
 			if (
 				numclients > 0 || zone->ProcessMobsWhileEmpty() ||
 				(mob && s2 && s2->PathWhenZoneIdle()) ||
-				mob_settle_timer->Enabled()
+				mob_idle.settle_timer.Enabled()
 			) {
 				mob_dead = !mob->Process();
 			} else {
@@ -3145,6 +3151,9 @@ void EntityList::Clear()
 	entity_list.RemoveAllObjects();
 	entity_list.RemoveAllRaids();
 	entity_list.RemoveAllLocalities();
+
+	// The worker can boot another zone, including the same zone again.
+	mob_idle = {};
 }
 
 void EntityList::UpdateWho(bool iSendFullUpdate)

@@ -42,6 +42,7 @@
 #include "common/seperator.h"
 #include "common/serverinfo.h"
 #include "common/strings.h"
+#include "common/util/uuid.h"
 #include "zone/dynamic_zone.h"
 #include "zone/expedition_db.h"
 #include "zone/guild_mgr.h"
@@ -55,9 +56,11 @@
 #include "zone/quest_parser_collection.h"
 #include "zone/spawn2.h"
 #include "zone/spawngroup.h"
+#include "zone/spire_zone_control.h"
 #include "zone/water_map.h"
 #include "zone/worldserver.h"
 #include "zone/zone_config.h"
+#include "zone/zone_event_scheduler.h"
 #include "zone/zone_reload.h"
 
 #include <cfloat>
@@ -75,6 +78,28 @@ extern NpcScaleManager* npc_scale_manager;
 
 volatile bool is_zone_loaded = false;
 Zone* zone = 0;
+static bool restore_worker_rules = false;
+
+static const std::string &StartupRuleset()
+{
+	static const auto name = RuleManager::Instance()->GetActiveRuleset();
+	return name;
+}
+
+static bool RestoreWorkerRules()
+{
+	// A matching ID alone cannot prove a clean load. LoadRules can change
+	// it before failing and runtime overrides do not change it at all.
+	auto *rules = RuleManager::Instance();
+	rules->ResetRules(true);
+	restore_worker_rules = !rules->LoadRules(&database, StartupRuleset(), false);
+	if (restore_worker_rules) {
+		LogError("Failed to restore worker ruleset [{}]", StartupRuleset());
+		return false;
+	}
+	ZoneEventScheduler::Instance()->ReapplyActiveRules();
+	return true;
+}
 
 void UpdateWindowTitle(char* iNewTitle);
 
@@ -90,6 +115,11 @@ bool Zone::Bootup(uint32 iZoneID, uint32 iInstanceID, bool is_static) {
 	}
 
 	LogInfo("Booting [{}] ([{}]:[{}])", zonename, iZoneID, iInstanceID);
+
+	if (restore_worker_rules && !RestoreWorkerRules()) {
+		worldserver.SetZoneData(0);
+		return false;
+	}
 
 	numclients = 0;
 	zone = new Zone(iZoneID, iInstanceID, zonename);
@@ -869,15 +899,34 @@ bool Zone::IsLoaded() {
 
 void Zone::Shutdown(bool quiet)
 {
+	Unload(quiet, UnloadReason::Normal);
+}
+
+bool Zone::StopForSpire(const std::string &token)
+{
+	// Recheck at the unload boundary. An explicit empty-zone stop must
+	// never kick clients or terminate the worker World will need to reboot.
+	if (zone != this || !is_zone_loaded || !worldserver.Connected() || !MatchesSpireBoot(token) ||
+		!RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions) ||
+		IsStaticZone() || GetInstanceID() || GetInstanceVersion() || IsSpireOccupied()) {
+		return false;
+	}
+	Unload(false, UnloadReason::SpireStop);
+	return !zone && !is_zone_loaded;
+}
+
+void Zone::Unload(bool quiet, UnloadReason reason)
+{
 	if (!is_zone_loaded) {
 		return;
 	}
 
 	DataBucket::DeleteCachedBuckets(DataBucketLoadType::Zone, zone->GetZoneID(), zone->GetInstanceID());
-	// save and kick all clients
-	for (auto c : entity_list.GetClientList()) {
-		c.second->Save();
-		c.second->WorldKick();
+	if (reason == UnloadReason::Normal) {
+		for (auto c : entity_list.GetClientList()) {
+			c.second->Save();
+			c.second->WorldKick();
+		}
 	}
 
 	if (m_save_zone_state && RuleB(Zone, StateSavingOnShutdown) && zone && zone->IsLoaded()) {
@@ -930,12 +979,18 @@ void Zone::Shutdown(bool quiet)
 	ResetAuth();
 	safe_delete(zone);
 	entity_list.ClearAreas();
+	// Restore the idle parser without a zone, then discard timers queued by unload callbacks.
 	parse->ReloadQuests(true);
+	quest_manager.ClearTimersOnZoneUnload();
 	UpdateWindowTitle(nullptr);
 
 	EQEmuLogSys::Instance()->CloseFileLogs();
 
-	if (RuleB(Zone, KillProcessOnDynamicShutdown)) {
+	if (reason == UnloadReason::SpireStop) {
+		restore_worker_rules = true;
+	}
+
+	if (reason == UnloadReason::Normal && RuleB(Zone, KillProcessOnDynamicShutdown)) {
 		LogInfo("Shutting down");
 		EQ::EventLoop::Get().Shutdown();
 	}
@@ -1140,10 +1195,21 @@ bool Zone::Init(bool is_static) {
 		);
 	} // if that fails, try the file name, then load defaults
 
-	if (RuleManager::Instance()->GetActiveRulesetID() != default_ruleset) {
-		std::string r_name = RuleSetsRepository::GetRuleSetName(database, default_ruleset);
-		if (r_name.size() > 0) {
-			RuleManager::Instance()->LoadRules(&database, r_name, false);
+	auto *rules = RuleManager::Instance();
+	// Capture the worker's startup selection before the first zone can override it.
+	const auto &startup_ruleset = StartupRuleset();
+	if (rules->GetActiveRulesetID() != default_ruleset) {
+		const auto zone_ruleset = RuleSetsRepository::GetRuleSetName(database, default_ruleset);
+		if (zone_ruleset.empty() && rules->GetActiveRuleset() != startup_ruleset && !RestoreWorkerRules()) {
+			return false;
+		}
+
+		if (!zone_ruleset.empty()) {
+			// A named set loads default rows and its own overrides. Neither
+			// necessarily defines every rule the previous zone changed.
+			rules->ResetRules(true);
+			rules->LoadRules(&database, zone_ruleset, false);
+			ZoneEventScheduler::Instance()->ReapplyActiveRules();
 		}
 	}
 
@@ -1445,6 +1511,10 @@ void Zone::AddAuth(ServerZoneIncomingClient_Struct* szic) {
 	strn0cpy(zca->lskey, szic->lskey, sizeof(zca->lskey));
 	zca->stale = false;
 	client_auth_list.Insert(zca);
+	if (spire_transfers && !spire_transfers->Empty() &&
+		RuleB(Zone, EnableSpireLivePositions) && RuleB(Zone, EnableSpireLiveActions)) {
+		spire_transfers->Arrived(Strings::ToLower(zca->charname));
+	}
 }
 
 void Zone::RemoveAuth(const char* iCharName, const char* iLSKey)
@@ -1830,7 +1900,32 @@ bool Zone::HasWeather()
 	}
 }
 
-void Zone::BeginSpirePlay()
+const std::string &Zone::GetSpireBootToken()
+{
+	if (spire_boot_token.empty()) {
+		spire_boot_token = EQ::Util::UUID::Generate().ToString();
+	}
+	return spire_boot_token;
+}
+
+void Zone::ExpectSpireTransfer(const std::string &name)
+{
+	if (!spire_transfers) {
+		spire_transfers = std::make_unique<Spire::ZoneTransfers>();
+	}
+	spire_transfers->Expect(
+		Strings::ToLower(name), Spire::ZoneActivity::Clock::now(), std::chrono::seconds(AUTHENTICATION_TIMEOUT)
+	);
+}
+
+bool Zone::IsSpireOccupied()
+{
+	// Include hidden, offline, zoning and still-authenticating clients.
+	return numclients || !entity_list.GetClientList().empty() || client_auth_list.GetFirst() ||
+		(spire_transfers && spire_transfers->InTransit(Spire::ZoneActivity::Clock::now()));
+}
+
+void Zone::BeginSpirePlay(std::string_view boot_token)
 {
 	if (IsStaticZone() || GetInstanceID() || GetInstanceVersion() ||
 		!RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
@@ -1838,7 +1933,15 @@ void Zone::BeginSpirePlay()
 	}
 	// No timer, per-frame clock reads or NPC scans on ordinary boots.
 	// A closed tab, lost connection or missing permission stops renewal.
-	activity.BeginPlay(Spire::ZoneActivity::Clock::now());
+	if (!boot_token.empty()) {
+		spire_boot_token = boot_token;
+	}
+	activity.BeginPlay(Spire::ZoneActivity::Clock::now(), !boot_token.empty());
+	if (spire_play_timer) {
+		// Start only arms a stopped timer. Repeated holds reuse the same one.
+		spire_play_timer->Start(1000, true);
+		return;
+	}
 	spire_play_timer = std::make_unique<EQ::Timer>(1000, true, [this](EQ::Timer *timer) {
 		activity.ExpirePlay(
 			Spire::ZoneActivity::Clock::now(),

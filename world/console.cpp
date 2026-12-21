@@ -129,6 +129,9 @@ void ConsoleApi(
 
 	if (method == "get_zone_list" && CanStartSpireZone(connection)) {
 		root["spire_zone_start"] = true;
+		if (Spire::SupportsZoneControl(*ZSList::Instance())) {
+			root["spire_zone_control"] = true;
+		}
 	}
 
 	root["execution_time"] = std::to_string(timer.elapsed());
@@ -907,12 +910,18 @@ static void ConsoleSpireZoneStart(
 	const std::vector<std::string> &args
 )
 {
-	const auto id = args.size() == 1 ? Spire::ParseBaseZone(args.front()) : uint16_t{0};
+	const bool tracked = args.size() == 2 && args[1] == "tracked";
+	const auto id = args.size() == 1 || tracked ? Spire::ParseBaseZone(args.front()) : uint16_t{0};
 	const char *status = "disabled";
+	std::string token;
 	if (CanStartSpireZone(connection)) {
 		status = id && ZoneStore::Instance()->GetZone(id, 0)
-			? Spire::StartBaseZone(*ZSList::Instance(), id, SupportZonePort)
+			? Spire::StartBaseZone(*ZSList::Instance(), id, SupportZonePort, tracked ? &token : nullptr)
 			: "invalid";
+	}
+	if (!token.empty()) {
+		connection->SendLine(fmt::format(R"({{"zone":{},"status":"{}","token":"{}"}})", id, status, token));
+		return;
 	}
 	connection->SendLine(fmt::format("{{\"zone\":{},\"status\":\"{}\"}}", id, status));
 }

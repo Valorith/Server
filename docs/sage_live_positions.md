@@ -7,7 +7,7 @@
 | `Zone:EnableSpireLivePositions` | Allows observation of visible players, NPCs, pets and corpses. Turning it off stops both viewing and actions. |
 | `Zone:EnableSpireLiveActions` | Allows Spire to act on eligible targets while observation is enabled. Leave this off for a read-only view. |
 
-Both methods require the zone WebSocket API’s loopback support identity, access level 200 and the `X-Spire-Live: 1` header on the WebSocket upgrade. Browser fetch metadata (`Sec-Fetch-Site` or `Sec-Fetch-Mode`) disqualifies the connection. This distinguishes the Spire backend from browser scripts. The header is public. Keep the console and zone API restricted to trusted processes. The zone checks its ID, instance, version and runtime rules on each request. Spire checks the active database, grants and saved rules before opening a feed or issuing commands.
+Live methods require the zone WebSocket API’s loopback support identity, access level 200 and the `X-Spire-Live: 1` header on the WebSocket upgrade. Browser fetch metadata (`Sec-Fetch-Site` or `Sec-Fetch-Mode`) disqualifies the connection. This distinguishes the Spire backend from browser scripts. The header is public. Keep the console and zone API restricted to trusted processes. The zone checks its ID, instance, version and runtime rules on each request. Spire checks the active database, grants and saved rules before opening a feed or issuing commands.
 
 ## Hosting
 
@@ -17,15 +17,17 @@ Serve the editor over HTTPS. On hosted Spire, pin `SPIRE_LIVE_CONNECTION_ID` to 
 
 When Spire and EQEmu share a host, Spire connects to loopback directly. When they run on separate hosts, configure `SPIRE_LIVE_SOCKS5_PORT` on Spire for a private SSH dynamic forward to the game host. Restrict the forwarding account to the World console and zone API ports on game-host loopback. Isolate the local forward from untrusted processes. All zones must be reachable on that same game host. Keep the console and WebSocket ports off public networks. See `docs/development/sage-scene-tools.md` in the matching Spire release for deployment details.
 
-## Starting a base zone from Play
+## Zone controls
 
-Enable both Live rules in World and on the target zone’s ruleset. Reload World and the affected zone processes after changing rules. World advertises `spire_zone_start` in `api get_zone_list` only to the local administrator when both World rules allow it. The matching Spire build checks the saved target rules and GM grant and requires a confirmation in Play.
+Enable both Live rules in World and on the target ruleset for control. Reload the rules on both. A local administrator sees `spire_zone_start` in `api get_zone_list` when World allows it. World also advertises `spire_zone_control` when every connected worker supports the protocol. Workers indicate support in the existing boot handshake. Update the entire pool before using the new controls.
 
-The local level-200 console command `spirezonestart <zone id>` accepts a single numeric base zone ID. World checks locks, existing assignments and pending boots before asking a connected, idle dynamic worker to load version 0, instance 0. Provision dynamic workers through the normal launcher. World creates no new process, instance, character or client connection for this operation.
+- **Start** asks World for an unlocked version 0, instance 0 zone. The local level-200 command `spirezonestart <zone id> tracked` assigns one connected idle dynamic worker. Provision workers through the normal launcher. A new assignment returns a boot ID. An existing reservation returns no ID. The original command without `tracked` remains available to older Spire builds.
+- **Status** uses `live_zone_control` on the worker to read the boot ID, activity window, permanent status and occupancy. Each mutation must match that boot. Spire requires a separate operator confirmation for Start, Keep active, Stop and Restart.
+- **Keep active** opens a 20-second activity window on a running dynamic base. A tracked Start opens the same window. An authorized viewer can renew it through `get_live_positions` with `play: true` and a matching `play_boot`. Check `play_active` in the response. With no position feed, Spire sends a small `keep` request instead. Neither renewal can open an expired window. Without renewal, or after either rule turns off, the ordinary idle policy takes over. Quest overrides remain independent. Other boots allocate no activity timer.
+- **Stop** only unloads an empty dynamic base. The worker checks connected clients, pending authentication and in-flight transfers. It asks World for approval on the same ordered connection as admissions and accepts approval for two seconds. World checks the assignment, locks and population. Transfers that arrive during unload wait for completion, release of the assignment or disconnect. The worker rechecks the boot, rules and occupancy immediately before unloading. It leaves the process available for reuse and never kicks a player. An operator can poll only the matching result on the original control socket.
+- **Restart** uses a confirmed stop followed by a single start after World releases the old assignment. Spire records partial completion if it cannot confirm the replacement. A lost reply never causes a second stop or start.
 
-An explicitly started zone can process NPCs without clients. The Play holder renews that activity through the existing `get_live_positions` request with `play: true`. The response includes `play_active` on successful samples. A false or missing acknowledgement cannot confirm that the zone is being kept awake. This flag cannot wake a normal boot or revive an expired session.
-
-Without a renewal for 20 seconds, or after either rule is disabled in the zone, the normal empty-zone behavior resumes. Quest overrides are independent. Other boots allocate no Play timer. The map and ordinary Live observers never renew Play.
+Opening a view does not start a zone. The zone map, Edit, Play and Live can share an explicit hold while the same operator views that base. Ordinary observers cannot renew someone else’s hold. Install the correct zone collision maps on the game host. Without a map, a fleeing NPC skips path calculation instead of accessing missing geometry.
 
 ## Position feed
 

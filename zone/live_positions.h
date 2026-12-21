@@ -179,6 +179,7 @@ struct Appearance {
 
 struct Source {
 	uint32_t zone, instance, version;
+	uint64_t boot = 0;
 	bool operator==(const Source &) const = default;
 };
 
@@ -268,7 +269,7 @@ public:
 			return result;
 		}
 		// A recycled process keeps its socket and rate limit. Never let a
-		// matching cursor carry a baseline into another zone or instance.
+		// matching cursor carry a baseline into another zone, instance or boot.
 		const bool reset = source != baseline || sequence == UINT32_MAX ||
 			now > next_sample + std::chrono::seconds(2);
 		next_sample = now + std::chrono::milliseconds(180);

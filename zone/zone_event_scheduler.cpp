@@ -2,6 +2,30 @@
 
 #include <ctime>
 
+static void ApplyScheduledRule(const ServerScheduledEventsRepository::ServerScheduledEvents &event)
+{
+	const auto params = Strings::Split(event.event_data, '=');
+	if (params.size() < 2 || params[0].empty() || params[1].empty()) {
+		return;
+	}
+	LogScheduler(
+		"Activating Event [{}] scheduled rule change, setting rule [{}] to [{}]",
+		event.description, params[0], params[1]
+	);
+	RuleManager::Instance()->SetRule(params[0], params[1], nullptr, false, true);
+}
+
+void ZoneEventScheduler::ReapplyActiveRules()
+{
+	// A fresh ruleset replaces runtime changes. The normal scheduler
+	// deliberately skips events it considers already active.
+	for (auto &event : m_active_events) {
+		if (event.event_type == ServerEvents::EVENT_TYPE_RULE_CHANGE && ValidateEventReadyToActivate(event)) {
+			ApplyScheduledRule(event);
+		}
+	}
+}
+
 void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_service)
 {
 	std::time_t time = std::time(nullptr);
@@ -93,18 +117,7 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 				}
 
 				if (e.event_type == ServerEvents::EVENT_TYPE_RULE_CHANGE) {
-					auto params     = Strings::Split(e.event_data, '=');
-					auto rule_key   = params[0];
-					auto rule_value = params[1];
-					if (!rule_key.empty() && !rule_value.empty()) {
-						LogScheduler(
-							"Activating Event [{}] scheduled rule change, setting rule [{}] to [{}]",
-							e.description,
-							rule_key,
-							rule_value
-						);
-						RuleManager::Instance()->SetRule(rule_key, rule_value, nullptr, false, true);
-					}
+					ApplyScheduledRule(e);
 					m_active_events.push_back(e);
 				}
 

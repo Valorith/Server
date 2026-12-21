@@ -63,6 +63,7 @@ public:
 
 	void ClearTimers(Mob *who);
 	void ClearAllTimers();
+	void ClearTimersOnZoneUnload();
 
 	//quest functions
 	void echo(int colour, const char *str);

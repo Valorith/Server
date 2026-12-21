@@ -86,11 +86,13 @@ void ZSList::Remove(const std::string &uuid)
 			auto port = (*iter)->GetCPort();
 			(*iter)->CheckToClearTraderAndBuyerTables();
 
+			auto departing = std::move(*iter);
 			zone_server_list.erase(iter);
 
 			if (port != 0) {
 				m_ports_free.push_back(port);
 			}
+			departing->ResumeSpireTransfers();
 			return;
 		}
 		iter++;

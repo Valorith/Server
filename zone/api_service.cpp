@@ -31,6 +31,7 @@
 #include "zone/entity.h"
 #include "zone/live_positions.h"
 #include "zone/object.h"
+#include "zone/spire_zone_control.h"
 #include "zone/task_manager.h"
 #include "zone/worldserver.h"
 #include "zone/zone.h"
@@ -45,6 +46,14 @@
 
 extern Zone *zone;
 extern WorldServer worldserver;
+
+// The worker keeps its WebSocket server between zone lifetimes.
+static void RequireLoadedZone()
+{
+	if (!zone || !zone->IsLoaded() || !zone->GetZoneID()) {
+		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
+	}
+}
 
 /**
  * @param connection
@@ -83,9 +92,7 @@ EQ::Net::WebsocketLoginStatus CheckLogin(
  */
 Json::Value ApiGetPacketStatistics(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	auto        &list = entity_list.GetClientList();
@@ -156,9 +163,7 @@ Json::Value ApiGetPacketStatistics(EQ::Net::WebsocketServerConnection *connectio
 
 Json::Value ApiGetOpcodeList(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	for (auto   i = 0; i < _maxEmuOpcode; ++i) {
@@ -172,9 +177,7 @@ Json::Value ApiGetOpcodeList(EQ::Net::WebsocketServerConnection *connection, Jso
 
 Json::Value ApiGetNpcListDetail(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	auto        &list = entity_list.GetNPCList();
@@ -266,9 +269,7 @@ Json::Value ApiGetNpcListDetail(EQ::Net::WebsocketServerConnection *connection, 
 
 Json::Value ApiGetDoorListDetail(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	auto        &door_list = entity_list.GetDoorsList();
@@ -310,9 +311,7 @@ Json::Value ApiGetDoorListDetail(EQ::Net::WebsocketServerConnection *connection,
 
 Json::Value ApiGetCorpseListDetail(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	auto        &corpse_list = entity_list.GetCorpseList();
@@ -350,9 +349,7 @@ Json::Value ApiGetCorpseListDetail(EQ::Net::WebsocketServerConnection *connectio
 
 Json::Value ApiGetObjectListDetail(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	auto        &list = entity_list.GetObjectList();
@@ -386,9 +383,7 @@ Json::Value ApiGetObjectListDetail(EQ::Net::WebsocketServerConnection *connectio
 
 Json::Value ApiGetMobListDetail(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	auto        &list = entity_list.GetMobList();
@@ -591,9 +586,7 @@ Json::Value ApiGetMobListDetail(EQ::Net::WebsocketServerConnection *connection, 
 
 Json::Value ApiGetClientListDetail(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	auto        &list = entity_list.GetClientList();
@@ -790,9 +783,7 @@ Json::Value ApiGetClientListDetail(EQ::Net::WebsocketServerConnection *connectio
 
 Json::Value ApiGetZoneAttributes(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 	Json::Value row;
@@ -837,9 +828,7 @@ Json::Value ApiGetZoneAttributes(EQ::Net::WebsocketServerConnection *connection,
 
 Json::Value ApiGetLogsysCategories(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (!zone || (zone && zone->GetZoneID() == 0)) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 
@@ -860,9 +849,7 @@ Json::Value ApiGetLogsysCategories(EQ::Net::WebsocketServerConnection *connectio
 
 Json::Value ApiSetLoggingLevel(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
-	if (zone->GetZoneID() == 0) {
-		throw EQ::Net::WebsocketException("Zone must be loaded to invoke this call");
-	}
+	RequireLoadedZone();
 
 	Json::Value response;
 
@@ -905,23 +892,33 @@ void RegisterApiLogEvent(std::unique_ptr<EQ::Net::WebsocketServer> &server)
 	);
 }
 
-static bool IsLocalSupportRequest(EQ::Net::WebsocketServerConnection *connection)
+static bool IsLocalAdminSocket(EQ::Net::WebsocketServerConnection *connection)
 {
 	const auto address = connection->RemoteIP();
 	// Dual-stack listeners report IPv4 loopback as an IPv4-mapped address.
-	return zone && connection->GetAccountID() == 0 && (address == "127.0.0.1" || address == "::ffff:127.0.0.1");
+	return connection->GetAccountID() == 0 && (address == "127.0.0.1" || address == "::ffff:127.0.0.1");
+}
+
+static bool IsLocalSupportRequest(EQ::Net::WebsocketServerConnection *connection)
+{
+	return zone && IsLocalAdminSocket(connection);
+}
+
+static bool IsLiveSocket(EQ::Net::WebsocketServerConnection *connection)
+{
+	// A web page can reach a loopback listener. Require an explicit
+	// server-side handshake header in addition to the support identity.
+	return IsLocalAdminSocket(connection) &&
+		connection->GetRequestHeader("X-Spire-Live") == "1" &&
+		connection->GetRequestHeader("Sec-Fetch-Site").empty() &&
+		connection->GetRequestHeader("Sec-Fetch-Mode").empty();
 }
 
 // The console may keep a socket across zone shutdown and reuse. Match the
 // complete source for reads and mutations, including instance version.
 static bool IsLiveSource(EQ::Net::WebsocketServerConnection *connection, const Json::Value &params)
 {
-	// A web page can reach a loopback listener. Require an explicit
-	// server-side handshake header in addition to the support identity.
-	return IsLocalSupportRequest(connection) && zone->IsLoaded() && params.isObject() &&
-		connection->GetRequestHeader("X-Spire-Live") == "1" &&
-		connection->GetRequestHeader("Sec-Fetch-Site").empty() &&
-		connection->GetRequestHeader("Sec-Fetch-Mode").empty() &&
+	return zone && zone->IsLoaded() && IsLiveSocket(connection) && params.isObject() &&
 		params["zone"].isUInt() && params["zone"].asUInt() == zone->GetZoneID() &&
 		params["instance"].isUInt() && params["instance"].asUInt() == zone->GetInstanceID() &&
 		params["version"].isUInt() && params["version"].asUInt() == zone->GetInstanceVersion();
@@ -929,13 +926,49 @@ static bool IsLiveSource(EQ::Net::WebsocketServerConnection *connection, const J
 
 static Spire::Source LiveSource()
 {
-	return {zone->GetZoneID(), zone->GetInstanceID(), zone->GetInstanceVersion()};
+	return {zone->GetZoneID(), zone->GetInstanceID(), zone->GetInstanceVersion(), zone->GetLiveBoot()};
 }
 
 static Spire::Positions &LivePositions()
 {
 	static Spire::Positions positions;
 	return positions;
+}
+
+static Json::Value ApiLiveZoneControl(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
+{
+	if (params.isObject() && params["op"] == "result" && params.size() == 5 &&
+		params["zone"].isUInt() && params["version"].isUInt() && !params["version"].asUInt() &&
+		params["instance"].isUInt() && !params["instance"].asUInt() && params["token"].isString() &&
+		IsLiveSocket(connection)) {
+		return Spire::WorkerStop().Read(connection->GetID(), params["zone"].asUInt(),
+			params["token"].asString(), Spire::StopRequest::Clock::now());
+	}
+	if (!RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
+		return Spire::ZoneControlResult("disabled");
+	}
+	if (!zone || !zone->IsLoaded() || !worldserver.Connected()) {
+		return Spire::ZoneControlResult("unavailable");
+	}
+	if (!IsLiveSource(connection, params)) {
+		return Spire::ZoneControlResult("stale");
+	}
+	return Spire::ControlBaseZone(*zone, params, [&](const std::string &token) {
+		auto &stop = Spire::WorkerStop();
+		const auto now = Spire::StopRequest::Clock::now();
+		if (stop.Waiting(now)) {
+			return Spire::ZoneControlResult("stale");
+		}
+		stop = {zone->GetZoneID(), connection->GetID(), token,
+			EQ::Util::UUID::Generate().ToString(), now + std::chrono::seconds(2)};
+		ServerPacket packet(ServerOP_SpireZoneAdmission, sizeof(SpireZoneAdmission_Struct));
+		auto &msg = *reinterpret_cast<SpireZoneAdmission_Struct *>(packet.pBuffer);
+		msg.zone_id = stop.zone_id;
+		msg.phase = SpireZoneAdmission_Struct::Phase::Request;
+		std::memcpy(msg.request, stop.id.data(), sizeof(msg.request));
+		worldserver.SendPacket(&packet);
+		return stop.Read(stop.socket, stop.zone_id, stop.id, now);
+	});
 }
 
 // A target is resolved for this request only. Death can transfer the same
@@ -1099,7 +1132,12 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 		throw EQ::Net::WebsocketException("Live zone unavailable");
 	}
 
-	auto result = LivePositions().Sample(RuleB(Zone, EnableSpireLivePositions), LiveSource(),
+	if (!RuleB(Zone, EnableSpireLivePositions)) {
+		Json::Value response;
+		response["status"] = "disabled";
+		return response;
+	}
+	auto result = LivePositions().Sample(true, LiveSource(),
 		params["since"].asUInt(), std::chrono::steady_clock::now(), [&params](auto emit) {
 			// Older Spire relays expect exactly 17 fields for a full actor.
 			const bool combat = params.isMember("combat") && params["combat"].isBool() && params["combat"].asBool();
@@ -1151,7 +1189,10 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 		});
 	if (params.isMember("play") && params["play"].isBool() && params["play"].asBool() && result["status"] == "ok") {
 		// An ordinary position snapshot can succeed even after Play expired.
-		result["play_active"] = RuleB(Zone, EnableSpireLiveActions) && zone->RenewSpirePlay();
+		const bool matches = params.isMember("play_boot") ?
+			params["play_boot"].isString() && zone->MatchesSpireBoot(params["play_boot"].asString()) :
+			!zone->RequiresSpireBoot();
+		result["play_active"] = matches && RuleB(Zone, EnableSpireLiveActions) && zone->RenewSpirePlay();
 	}
 	return result;
 }
@@ -2737,6 +2778,7 @@ void RegisterApiService(std::unique_ptr<EQ::Net::WebsocketServer> &server)
 	server->SetMethodHandler("get_corpse_list_detail", &ApiGetCorpseListDetail, 50);
 	server->SetMethodHandler("move_support_target", &ApiMoveSupportTarget, 200);
 	server->SetMethodHandler("get_live_positions", &ApiGetLivePositions, 200);
+	server->SetMethodHandler("live_zone_control", &ApiLiveZoneControl, 200);
 	server->SetMethodHandler("live_action", &ApiLiveAction, 200);
 	server->SetMethodHandler("live_inspect", &ApiLiveInspect, 200);
 	server->SetMethodHandler("live_loot_edit", &ApiLiveLootEdit, 200);

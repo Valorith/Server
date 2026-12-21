@@ -173,6 +173,13 @@ void QuestManager::ClearAllTimers() {
 	QTimerList.clear();
 }
 
+void QuestManager::ClearTimersOnZoneUnload()
+{
+	ClearAllTimers();
+	STimerList.clear();
+	PTimerList.clear();
+}
+
 //quest perl functions
 void QuestManager::echo(int colour, const char *str) {
 	QuestManagerCurrentQuestVars();

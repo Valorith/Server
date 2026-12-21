@@ -139,6 +139,10 @@ bool ZoneServer::SetZone(uint32 in_zone_id, uint32 in_instance_id, bool in_is_st
 
 	ClientList::Instance()->ZoneBootup(this);
 	zone_boot_timer.Start();
+	if (!in_zone_id) {
+		// The worker is now idle and can be selected by normal player zoning.
+		ResumeSpireTransfers();
+	}
 
 	return true;
 }
@@ -184,6 +188,35 @@ void ZoneServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p) {
 	auto pack = &tpack;
 
 	switch (opcode) {
+		case ServerOP_SpireZoneAdmission: {
+			using Phase = SpireZoneAdmission_Struct::Phase;
+			if (pack->size != sizeof(SpireZoneAdmission_Struct)) {
+				break;
+			}
+			auto &msg = *reinterpret_cast<SpireZoneAdmission_Struct *>(pack->pBuffer);
+			const std::string_view request(msg.request, sizeof(msg.request));
+			if (msg.phase == Phase::Complete) {
+				spire_gate.Complete(request);
+				break;
+			}
+			if (msg.phase != Phase::Request) {
+				break;
+			}
+			if (!RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
+				msg.phase = Phase::Disabled;
+			} else if (!msg.zone_id || msg.zone_id != GetZoneID() || GetInstanceID() || IsStaticZone() || IsSpireStopping()) {
+				msg.phase = Phase::Stale;
+			} else if (IsBootingUp() || NumPlayers()) {
+				msg.phase = Phase::Occupied;
+			} else if (ZSList::Instance()->IsZoneLocked(msg.zone_id)) {
+				msg.phase = Phase::Locked;
+			} else {
+				spire_gate.Begin(request);
+				msg.phase = Phase::Approved;
+			}
+			SendPacket(pack);
+			break;
+		}
 		case 0:
 		case ServerOP_KeepAlive:
 		case ServerOP_ZAAuth: {
@@ -192,6 +225,7 @@ void ZoneServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p) {
 		case ServerOP_LSZoneBoot: {
 			if (pack->size == sizeof(ZoneBoot_Struct)) {
 				auto zbs = (ZoneBoot_Struct*) pack->pBuffer;
+				spire_control = (zbs->worker_features & ZoneBoot_Struct::SpireZoneControl) != 0;
 				SetCompile(zbs->compile_time);
 			}
 
@@ -868,6 +902,23 @@ void ZoneServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p) {
 					ZSList::Instance()->FindByZoneID(ztz->requested_zone_id)
 				);
 
+				if (ingress_server && ingress_server->IsSpireStopping()) {
+					// Egress already saved the destination coordinates. Wait for
+					// the decision, then run ordinary zoning with fresh routing
+					// instead of rejecting a transfer mid-save. Retain no pointers.
+					ingress_server->spire_gate.Defer(
+						std::string(ztz->name, strnlen(ztz->name, sizeof(ztz->name))),
+						[origin = GetID(), transfer = *ztz]() mutable {
+							auto *from = ZSList::Instance()->FindByID(origin);
+							if (from && from->IsConnected() && from->GetZoneID() == transfer.current_zone_id &&
+								from->GetInstanceID() == transfer.current_instance_id) {
+								EQ::Net::StaticPacket request(&transfer, sizeof(transfer));
+								from->HandleMessage(ServerOP_ZoneToZoneRequest, request);
+							}
+						}
+					);
+					break;
+				}
 				if (ingress_server) {
 					LogZoning(
 						"Found a zone already booted for ZoneToZone for client [{}] for ingress_server from zone [{}] found booted zone",

@@ -25,6 +25,7 @@
 #include "common/timer.h"
 #include "common/emu_constants.h"
 #include "world/console.h"
+#include "world/spire_zone_start.h"
 
 #include <cstring>
 #include <string>
@@ -70,6 +71,9 @@ public:
 	inline uint32		GetID() const		{ return zone_server_id; }
 	inline bool			IsBootingUp() const	{ return is_booting_up; }
 	inline bool			IsStaticZone() const{ return is_static_zone; }
+	bool IsSpireStopping() const { return spire_gate.Active(); }
+	void ResumeSpireTransfers() { spire_gate.Reset(); }
+	bool SupportsSpireControl() const { return spire_control; }
 	inline uint32		NumPlayers() const	{ return zone_player_count; }
 	inline void			AddPlayer()			{ zone_player_count++; }
 	inline void			RemovePlayer()		{ zone_player_count--; }
@@ -98,6 +102,8 @@ private:
 	uint32	zone_server_zone_id;
 	uint32	zone_server_previous_zone_id;
 	Timer	zone_boot_timer;
+	Spire::AdmissionGate spire_gate;
+	bool spire_control = false;
 	uint32	instance_id;	//instance ids contain a zone id, and a zone version
 	uint32  zone_os_process_id;
 	std::string launcher_name;	//the launcher which started us

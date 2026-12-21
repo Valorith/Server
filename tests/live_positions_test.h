@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/spire_play.h"
 #include "zone/live_positions.h"
 #include "cppunit/cpptest.h"
 #include <limits>
@@ -11,6 +12,7 @@ public:
 		TEST_ADD(LivePositionsTest::GatesVisitsAndResynchronizes);
 		TEST_ADD(LivePositionsTest::TracksMovementReuseAndRemoval);
 		TEST_ADD(LivePositionsTest::RecycledZoneRequiresSnapshot);
+		TEST_ADD(LivePositionsTest::SameZoneRestartInvalidatesActors);
 		TEST_ADD(LivePositionsTest::StationaryNpcLevelChange);
 		TEST_ADD(LivePositionsTest::CombatSignals);
 		TEST_ADD(LivePositionsTest::PvpRequiresEligibleOpponents);
@@ -70,6 +72,29 @@ private:
 			since = frame["seq"].asUInt();
 			now += 200ms;
 		}
+	}
+
+	void SameZoneRestartInvalidatesActors() {
+		using namespace std::chrono_literals;
+		Spire::Positions positions;
+		Spire::ZoneActivity first, second;
+		const Spire::Source before{4, 0, 0, first.LiveBoot()}, after{4, 0, 0, second.LiveBoot()};
+		TEST_ASSERT(before.boot == first.LiveBoot() && before.boot != after.boot);
+		const Spire::Identity actor{1, 1234, 7};
+		const auto now = Clock::now();
+		auto visit = [&](auto emit) {
+			emit(5, Spire::Kind::NPC, 1, 2, 3, 4, "Rat", 1234, 7, {36, 2, 0, 3, 1}, actor, Spire::Depop);
+		};
+		const auto frame = positions.Sample(true, before, 0, now, visit);
+		const auto token = Changes(frame)[0][15].asUInt();
+		const auto since = frame["seq"].asUInt();
+		TEST_ASSERT(positions.CanAct(before, 5, Spire::Kind::NPC, actor, token, Spire::Depop, now));
+		TEST_ASSERT(!positions.CanAct(after, 5, Spire::Kind::NPC, actor, token, Spire::Depop, now));
+		TEST_ASSERT(!positions.CanInspect(after, 5, Spire::Kind::NPC, actor, token, now));
+		TEST_ASSERT(positions.Sample(true, after, since, now + 10ms, visit)["status"] == "busy");
+		const auto fresh = positions.Sample(true, after, since, now + 200ms, visit);
+		TEST_ASSERT(fresh["full"].asBool() && Changes(fresh)[0][15].asUInt() != token);
+		TEST_ASSERT(!positions.CanInspect(after, 5, Spire::Kind::NPC, actor, token, now + 200ms));
 	}
 
 	void CombatSignals() {

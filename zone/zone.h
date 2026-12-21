@@ -107,6 +107,7 @@ struct NPCType;
 struct ServerZoneIncomingClient_Struct;
 class MobMovementManager;
 namespace EQ { class Timer; }
+namespace Spire { class ZoneTransfers; }
 
 class Zone {
 public:
@@ -122,8 +123,16 @@ public:
 	bool is_zone_time_localized;
 	void SetQuestIdleOverride(bool on) { activity.SetQuestOverride(on); }
 	bool ProcessMobsWhileEmpty() const { return activity.ProcessMobs(); }
-	void BeginSpirePlay();
+	uint64_t GetLiveBoot() { return activity.LiveBoot(); }
+	void BeginSpirePlay(std::string_view boot_token = {});
 	bool RenewSpirePlay() { return activity.RenewPlay(Spire::ZoneActivity::Clock::now()); }
+	bool IsSpirePlayActive() const { return activity.PlayActive(Spire::ZoneActivity::Clock::now()); }
+	bool RequiresSpireBoot() const { return activity.Tracked(); }
+	const std::string &GetSpireBootToken();
+	bool MatchesSpireBoot(const std::string &token) const { return !spire_boot_token.empty() && token == spire_boot_token; }
+	void ExpectSpireTransfer(const std::string &name);
+	bool IsSpireOccupied();
+	bool StopForSpire(const std::string &token);
 	bool IsIdleWhenEmpty() const;
 	void SetIdleWhenEmpty(bool idle_when_empty);
 	uint32 GetSecondsBeforeIdle() const;
@@ -514,6 +523,9 @@ public:
 	std::vector<std::string> GetTimers();
 
 private:
+	enum class UnloadReason { Normal, SpireStop };
+	void Unload(bool quiet, UnloadReason reason);
+
 	bool      allow_mercs;
 	bool      can_bind;
 	bool      can_castoutdoor;
@@ -561,6 +573,8 @@ private:
 	Timer                               autoshutdown_timer;
 	Spire::ZoneActivity                 activity;
 	std::unique_ptr<EQ::Timer>          spire_play_timer;
+	std::string                         spire_boot_token;
+	std::unique_ptr<Spire::ZoneTransfers> spire_transfers;
 	Timer                               clientauth_timer;
 	Timer                               initgrids_timer;
 	Timer                               qglobal_purge_timer;

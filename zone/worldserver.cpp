@@ -52,6 +52,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include "zone/raids.h"
 #include "zone/resurrection_xp.h"
 #include "zone/shared_task_zone_messaging.h"
+#include "zone/spire_zone_control.h"
 #include "zone/string_ids.h"
 #include "zone/titles.h"
 #include "zone/zone_config.h"
@@ -262,6 +263,7 @@ void WorldServer::OnConnected() {
 	pack = new ServerPacket(ServerOP_LSZoneBoot, sizeof(ZoneBoot_Struct));
 	ZoneBoot_Struct* zbs = (ZoneBoot_Struct*)pack->pBuffer;
 	strcpy(zbs->compile_time, LAST_MODIFIED);
+	zbs->worker_features = ZoneBoot_Struct::SpireZoneControl;
 	SendPacket(pack);
 	safe_delete(pack);
 }
@@ -273,6 +275,30 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p)
 	ServerPacket *pack = &tpack;
 
 	switch (opcode) {
+	case ServerOP_SpireZoneAdmission: {
+		using Phase = SpireZoneAdmission_Struct::Phase;
+		if (pack->size != sizeof(SpireZoneAdmission_Struct)) {
+			break;
+		}
+		auto &msg = *reinterpret_cast<SpireZoneAdmission_Struct *>(pack->pBuffer);
+		auto &stop = Spire::WorkerStop();
+		if (stop.zone_id == msg.zone_id && stop.id == std::string_view(msg.request, sizeof(msg.request))) {
+			const char *denied = "stale";
+			switch (msg.phase) {
+			case Phase::Approved: denied = nullptr; break;
+			case Phase::Occupied: denied = "occupied"; break;
+			case Phase::Disabled: denied = "disabled"; break;
+			case Phase::Locked: denied = "locked"; break;
+			default: break;
+			}
+			stop.Finish(zone, denied, Spire::StopRequest::Clock::now());
+		}
+		if (msg.phase == Phase::Approved) {
+			msg.phase = Phase::Complete;
+			SendPacket(pack);
+		}
+		break;
+	}
 	case 0:
 	case ServerOP_KeepAlive: {
 		break;
@@ -535,6 +561,11 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p)
 				ztz->response = -1;
 			else {
 				ztz->response = 1;
+				if (RuleB(Zone, EnableSpireLivePositions) && RuleB(Zone, EnableSpireLiveActions) &&
+					!zone->IsStaticZone() && !zone->GetInstanceID() && !zone->GetInstanceVersion() &&
+					ztz->requested_zone_id == zone->GetZoneID() && !ztz->requested_instance_id) {
+					zone->ExpectSpireTransfer(std::string(ztz->name, strnlen(ztz->name, sizeof(ztz->name))));
+				}
 			}
 
 			SendPacket(pack);
@@ -682,16 +713,19 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p)
 			break;
 		}
 
-		if (s->admin_name[0] != 0) {
-			LogInfo("Zone bootup by {}.", s->admin_name);
+		static_assert(sizeof(s->admin_name) >= Spire::TrackedBoot.size() + 36 + 1);
+		const std::string_view origin(s->admin_name, strnlen(s->admin_name, sizeof(s->admin_name)));
+		const auto boot_token = Spire::PlayBootToken(origin);
+		if (!origin.empty()) {
+			LogInfo("Zone bootup by {}.", boot_token.empty() ? origin : std::string_view(Spire::PlayBoot));
 		}
 
 		const bool booted = Zone::Bootup(s->zone_id, s->instance_id, s->is_static);
 		if (zone) {
 			zone->SetZoneServerId(s->zone_server_id);
 			if (booted && !s->is_static && !s->instance_id &&
-				!std::memcmp(s->admin_name, Spire::PlayBoot, sizeof(Spire::PlayBoot))) {
-				zone->BeginSpirePlay();
+				(origin == Spire::PlayBoot || !boot_token.empty())) {
+				zone->BeginSpirePlay(boot_token);
 			}
 		}
 
