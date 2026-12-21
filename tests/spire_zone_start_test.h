@@ -2,6 +2,7 @@
 
 #include "world/spire_zone_start.h"
 #include "zone/spire_zone_control.h"
+#include "zone/zone_event_scheduler.h"
 #include "cppunit/cpptest.h"
 #include <memory>
 #include <vector>
@@ -16,6 +17,7 @@ public:
 		TEST_ADD(SpireZoneStartTest::OnlyNewBootGetsAnIdentity);
 		TEST_ADD(SpireZoneStartTest::MixedWorkersUseCompatibleBoots);
 		TEST_ADD(SpireZoneStartTest::RecheckAfterPlayerArrival);
+		TEST_ADD(SpireZoneStartTest::ReusedWorkerRestoresScheduledHotzone);
 		TEST_ADD(SpireZoneStartTest::OnlyExplicitPlayCanStayAwake);
 		TEST_ADD(SpireZoneStartTest::HoldReopensButKeepAndStatusCannot);
 		TEST_ADD(SpireZoneStartTest::RechecksBeforeEmptyStop);
@@ -166,6 +168,62 @@ private:
 		TEST_ASSERT(pool.Start() == "starting");
 		TEST_ASSERT(first.zone == 36 && second.zone == 54);
 		TEST_ASSERT(first.starts == 1 && second.starts == 1);
+	}
+
+	void ReusedWorkerRestoresScheduledHotzone()
+	{
+		struct Scheduler : ZoneEventScheduler {
+			using ZoneEventScheduler::m_active_events;
+			using ZoneEventScheduler::m_events;
+			using ZoneEventScheduler::ForEachActiveOnBoot;
+		} scheduler;
+
+		auto hot = ServerScheduledEventsRepository::NewEntity();
+		hot.id = 1;
+		hot.event_type = ServerEvents::EVENT_TYPE_HOT_ZONE_ACTIVE;
+		hot.event_data = "qeynos2,gfaydark,crushbone";
+		hot.year_start = 2000;
+		auto rule = hot;
+		rule.id = 2;
+		rule.event_type = ServerEvents::EVENT_TYPE_RULE_CHANGE;
+		auto flag = hot;
+		flag.id = 3;
+		flag.event_type = ServerEvents::EVENT_TYPE_CONTENT_FLAG_CHANGE;
+		scheduler.m_events = {hot, rule, flag};
+		scheduler.m_active_events = {rule, flag};
+		TEST_ASSERT(!scheduler.HotzoneOnBoot("gfaydark", false));
+
+		// A poll in a different zone remembers the event even without a match.
+		scheduler.m_active_events.push_back(hot);
+		TEST_ASSERT(!scheduler.HotzoneOnBoot("qeynos", false));
+		TEST_ASSERT(scheduler.HotzoneOnBoot("qeynos", true));
+		TEST_ASSERT(scheduler.HotzoneOnBoot("gfaydark", false));
+		TEST_ASSERT(scheduler.HotzoneOnBoot("crushbone", false));
+		TEST_ASSERT(scheduler.m_active_events.size() == 3);
+
+		// Changes received while idle supersede the cached active entry.
+		scheduler.m_events.front().event_data = "qeynos";
+		TEST_ASSERT(!scheduler.HotzoneOnBoot("gfaydark", false));
+		TEST_ASSERT(scheduler.HotzoneOnBoot("qeynos", false));
+		scheduler.m_events.front().year_end = 2001;
+		TEST_ASSERT(!scheduler.HotzoneOnBoot("qeynos", false));
+		TEST_ASSERT(scheduler.m_active_events.size() == 2 &&
+			scheduler.m_active_events[0].id == rule.id && scheduler.m_active_events[1].id == flag.id);
+
+		scheduler.m_active_events.push_back(hot);
+		scheduler.m_events.erase(scheduler.m_events.begin());
+		TEST_ASSERT(scheduler.HotzoneOnBoot("gfaydark", true));
+		TEST_ASSERT(scheduler.m_active_events.size() == 2);
+
+		scheduler.m_events.front().event_data = "Zone:EnableSpireLiveActions=false";
+		std::string applied;
+		auto apply = [&](const auto &event) { applied = event.event_data; };
+		scheduler.ForEachActiveOnBoot(ServerEvents::EVENT_TYPE_RULE_CHANGE, apply);
+		TEST_ASSERT(applied == "Zone:EnableSpireLiveActions=false");
+		scheduler.m_events.erase(scheduler.m_events.begin());
+		applied.clear();
+		scheduler.ForEachActiveOnBoot(ServerEvents::EVENT_TYPE_RULE_CHANGE, apply);
+		TEST_ASSERT(applied.empty() && scheduler.m_active_events.size() == 1 && scheduler.m_active_events[0].id == flag.id);
 	}
 
 	void OnlyExplicitPlayCanStayAwake()

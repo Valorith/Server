@@ -1,4 +1,5 @@
 #include "zone_event_scheduler.h"
+#include "zone/zone.h"
 
 #include <ctime>
 
@@ -19,11 +20,7 @@ void ZoneEventScheduler::ReapplyActiveRules()
 {
 	// A fresh ruleset replaces runtime changes. The normal scheduler
 	// deliberately skips events it considers already active.
-	for (auto &event : m_active_events) {
-		if (event.event_type == ServerEvents::EVENT_TYPE_RULE_CHANGE && ValidateEventReadyToActivate(event)) {
-			ApplyScheduledRule(event);
-		}
-	}
+	ForEachActiveOnBoot(ServerEvents::EVENT_TYPE_RULE_CHANGE, ApplyScheduledRule);
 }
 
 void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_service)
@@ -50,8 +47,10 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 		// the scheduler can properly end events if we set a new end date
 		SyncEventDataWithActiveEvents();
 
-		// active events
-		for (auto &e: m_active_events) {
+		// Finish reading each event before removing it. Several events can
+		// expire in one poll, including a hotzone restored on a reused worker.
+		bool reapply_events = false;
+		std::erase_if(m_active_events, [&](auto &e) {
 			LogSchedulerDetail("Looping active event [{}]", e.description);
 
 			// if event becomes no longer active
@@ -62,7 +61,7 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 					if (Strings::SearchDelim(e.event_data, zone->GetShortName()) != std::string::npos) {
 						zone->SetIsHotzone(false);
 					}
-					RemoveActiveEvent(e);
+					return true;
 				}
 
 				if (e.event_type == ServerEvents::EVENT_TYPE_RULE_CHANGE) {
@@ -71,7 +70,7 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 
 					// force active events clear and reapply all active events because we reset the entire state
 					// ideally if we could revert only the state of which was originally set we would only remove one active event
-					m_active_events.clear();
+					reapply_events = true;
 				}
 
 				if (e.event_type == ServerEvents::EVENT_TYPE_CONTENT_FLAG_CHANGE) {
@@ -83,9 +82,13 @@ void ZoneEventScheduler::Process(Zone *zone, WorldContentService *content_servic
 
 					// force active events clear and reapply all active events because we reset the entire state
 					// ideally if we could revert only the state of which was originally set we would only remove one active event
-					m_active_events.clear();
+					reapply_events = true;
 				}
 			}
+			return false;
+		});
+		if (reapply_events) {
+			m_active_events.clear();
 		}
 
 		// check for active

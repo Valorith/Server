@@ -1218,6 +1218,8 @@ bool Zone::Init(bool is_static) {
 		return false;
 	}
 
+	is_hotzone = ZoneEventScheduler::Instance()->HotzoneOnBoot(GetShortName(), is_hotzone);
+
 	zonemap  = Map::LoadMapFile(map_name);
 	watermap = WaterMap::LoadWaterMapfile(map_name);
 	pathing  = IPathfinder::Load(map_name);
