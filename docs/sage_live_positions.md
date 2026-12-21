@@ -1,4 +1,4 @@
-# Sage Live
+# Spire Game Editor Live
 
 [Spire’s 3D editor](https://github.com/Valorith/spire/pull/114) can watch a running zone and offer GM actions on selected targets. Both rules default to false. Persist each change on the intended ruleset, reload rules in the affected zones, and reopen the scene.
 
@@ -16,6 +16,16 @@ Upgrade World and all zone processes together, then install the matching Spire b
 Serve the editor over HTTPS. On hosted Spire, pin `SPIRE_LIVE_CONNECTION_ID` to the operator-managed database connection for this World and set `SPIRE_LIVE_WORLD_PORT` to its console port (default 9000). Grant view and GM access separately. The browser only contacts Spire.
 
 When Spire and EQEmu share a host, Spire connects to loopback directly. When they run on separate hosts, configure `SPIRE_LIVE_SOCKS5_PORT` on Spire for a private SSH dynamic forward to the game host. Restrict the forwarding account to the World console and zone API ports on game-host loopback. Isolate the local forward from untrusted processes. All zones must be reachable on that same game host. Keep the console and WebSocket ports off public networks. See `docs/development/sage-scene-tools.md` in the matching Spire release for deployment details.
+
+## Starting a base zone from Play
+
+Enable both Live rules in World and on the target zone’s ruleset. Reload World and the affected zone processes after changing rules. World advertises `spire_zone_start` in `api get_zone_list` only to the local administrator when both World rules allow it. The matching Spire build checks the saved target rules and GM grant and requires a confirmation in Play.
+
+The local level-200 console command `spirezonestart <zone id>` accepts a single numeric base zone ID. World checks locks, existing assignments and pending boots before asking a connected, idle dynamic worker to load version 0, instance 0. Provision dynamic workers through the normal launcher. World creates no new process, instance, character or client connection for this operation.
+
+An explicitly started zone can process NPCs without clients. The Play holder renews that activity through the existing `get_live_positions` request with `play: true`. The response includes `play_active` on successful samples. A false or missing acknowledgement cannot confirm that the zone is being kept awake. This flag cannot wake a normal boot or revive an expired session.
+
+Without a renewal for 20 seconds, or after either rule is disabled in the zone, the normal empty-zone behavior resumes. Quest overrides are independent. Other boots allocate no Play timer. The map and ordinary Live observers never renew Play.
 
 ## Position feed
 

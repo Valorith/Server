@@ -21,6 +21,7 @@ set(tests_headers
 	hextoi_32_64_test.h
 	ipc_mutex_test.h
 	live_positions_test.h
+	spire_zone_start_test.h
 	memory_mapped_file_test.h
 	resurrection_xp_test.h
 	reward_selection_test.h

@@ -1180,7 +1180,7 @@ void QuestManager::repopzone(bool is_forced)
 
 void QuestManager::processmobswhilezoneempty(bool on) {
 	if (zone) {
-		zone->quest_idle_override = on;
+		zone->SetQuestIdleOverride(on);
 	} else {
 		LogQuests(
 			"QuestManager::processmobswhilezoneempty called with nullptr zone. Probably syntax error in quest file"

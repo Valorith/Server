@@ -30,6 +30,7 @@
 #include "tests/hextoi_32_64_test.h"
 #include "tests/ipc_mutex_test.h"
 #include "tests/live_positions_test.h"
+#include "tests/spire_zone_start_test.h"
 #include "tests/memory_mapped_file_test.h"
 #include "tests/resurrection_xp_test.h"
 #include "tests/reward_selection_test.h"
@@ -62,6 +63,7 @@ int main()
 		tests.add(new RewardSelectionTest());
 		tests.add(new MemoryMappedFileTest());
 		tests.add(new LivePositionsTest());
+		tests.add(new SpireZoneStartTest());
 		tests.add(new ResurrectionXPTest());
 		tests.add(new IPCMutexTest());
 		tests.add(new FixedMemoryHashTest());

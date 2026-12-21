@@ -1033,7 +1033,7 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 		throw EQ::Net::WebsocketException("Live zone unavailable");
 	}
 
-	return LivePositions().Sample(RuleB(Zone, EnableSpireLivePositions), LiveSource(),
+	auto result = LivePositions().Sample(RuleB(Zone, EnableSpireLivePositions), LiveSource(),
 		params["since"].asUInt(), std::chrono::steady_clock::now(), [](auto emit) {
 			const bool manage = RuleB(Zone, EnableSpireLiveActions);
 			// GetClientByCharID scans the client list. Index visible clients
@@ -1067,6 +1067,11 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 			visit(entity_list.GetNPCList(), [&](NPC *n) { return DescribeLive(n, manage); });
 			visit(entity_list.GetCorpseList(), [&](Corpse *c) { return DescribeLive(c, manage, &owners); });
 		});
+	if (params.isMember("play") && params["play"].isBool() && params["play"].asBool() && result["status"] == "ok") {
+		// An ordinary position snapshot can succeed even after Play expired.
+		result["play_active"] = RuleB(Zone, EnableSpireLiveActions) && zone->RenewSpirePlay();
+	}
+	return result;
 }
 
 static Client *GetSupportClient(const Json::Value &params)

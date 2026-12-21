@@ -712,6 +712,7 @@ set(common_headers
     server_reload_types.h
     serverinfo.h
     servertalk.h
+    spire_play.h
     shared_tasks.h
     shareddb.h
     skill_caps.h

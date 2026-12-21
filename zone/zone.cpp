@@ -38,6 +38,7 @@
 #include "common/repositories/trader_repository.h"
 #include "common/repositories/zone_state_spawns_repository.h"
 #include "common/rulesys.h"
+#include "common/event/timer.h"
 #include "common/seperator.h"
 #include "common/serverinfo.h"
 #include "common/strings.h"
@@ -976,7 +977,6 @@ Zone::Zone(uint32 in_zoneid, uint32 in_instanceid, const char* in_short_name)
 	default_ruleset = 0;
 
 	is_zone_time_localized = false;
-	quest_idle_override = false;
 
 	loglevelvar = 0;
 	merchantvar = 0;
@@ -1585,7 +1585,7 @@ bool Zone::Process() {
 	if (!staticzone) {
 		if (autoshutdown_timer.Check()) {
 			ResetShutdownTimer();
-			if (numclients == 0) {
+			if (numclients == 0 && !activity.InPlay()) {
 				return false;
 			}
 		}
@@ -1828,6 +1828,26 @@ bool Zone::HasWeather()
 	} else {
 		return true;
 	}
+}
+
+void Zone::BeginSpirePlay()
+{
+	if (IsStaticZone() || GetInstanceID() || GetInstanceVersion() ||
+		!RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
+		return;
+	}
+	// No timer, per-frame clock reads or NPC scans on ordinary boots.
+	// A closed tab, lost connection or missing permission stops renewal.
+	activity.BeginPlay(Spire::ZoneActivity::Clock::now());
+	spire_play_timer = std::make_unique<EQ::Timer>(1000, true, [this](EQ::Timer *timer) {
+		activity.ExpirePlay(
+			Spire::ZoneActivity::Clock::now(),
+			RuleB(Zone, EnableSpireLivePositions) && RuleB(Zone, EnableSpireLiveActions)
+		);
+		if (!activity.InPlay()) {
+			timer->Stop();
+		}
+	});
 }
 
 void Zone::StartShutdownTimer(uint32 set_time)

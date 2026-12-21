@@ -34,6 +34,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include "common/say_link.h"
 #include "common/server_reload_types.h"
 #include "common/servertalk.h"
+#include "common/spire_play.h"
 #include "common/shared_tasks.h"
 #include "common/skill_caps.h"
 #include "zone/bot_command.h"
@@ -685,9 +686,13 @@ void WorldServer::HandleMessage(uint16 opcode, const EQ::Net::Packet &p)
 			LogInfo("Zone bootup by {}.", s->admin_name);
 		}
 
-		Zone::Bootup(s->zone_id, s->instance_id, s->is_static);
+		const bool booted = Zone::Bootup(s->zone_id, s->instance_id, s->is_static);
 		if (zone) {
 			zone->SetZoneServerId(s->zone_server_id);
+			if (booted && !s->is_static && !s->instance_id &&
+				!std::memcmp(s->admin_name, Spire::PlayBoot, sizeof(Spire::PlayBoot))) {
+				zone->BeginSpirePlay();
+			}
 		}
 
 		break;

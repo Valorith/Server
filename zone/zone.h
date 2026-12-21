@@ -19,6 +19,7 @@
 #pragma once
 
 #include "common/discord/discord.h"
+#include "common/spire_play.h"
 #include "common/eqtime.h"
 #include "common/linked_list.h"
 #include "common/random.h"
@@ -105,6 +106,7 @@ extern EntityList entity_list;
 struct NPCType;
 struct ServerZoneIncomingClient_Struct;
 class MobMovementManager;
+namespace EQ { class Timer; }
 
 class Zone {
 public:
@@ -118,7 +120,10 @@ public:
 	AA::Ability *GetAlternateAdvancementAbilityByRank(int rank_id);
 	AA::Rank *GetAlternateAdvancementRank(int rank_id);
 	bool is_zone_time_localized;
-	bool quest_idle_override;
+	void SetQuestIdleOverride(bool on) { activity.SetQuestOverride(on); }
+	bool ProcessMobsWhileEmpty() const { return activity.ProcessMobs(); }
+	void BeginSpirePlay();
+	bool RenewSpirePlay() { return activity.RenewPlay(Spire::ZoneActivity::Clock::now()); }
 	bool IsIdleWhenEmpty() const;
 	void SetIdleWhenEmpty(bool idle_when_empty);
 	uint32 GetSecondsBeforeIdle() const;
@@ -554,6 +559,8 @@ private:
 	Timer                               *Instance_Warning_timer;
 	Timer                               *Weather_Timer;
 	Timer                               autoshutdown_timer;
+	Spire::ZoneActivity                 activity;
+	std::unique_ptr<EQ::Timer>          spire_play_timer;
 	Timer                               clientauth_timer;
 	Timer                               initgrids_timer;
 	Timer                               qglobal_purge_timer;
