@@ -391,8 +391,8 @@ RULE_BOOL(Zone, StateSaveEntityVariables, true, "Set to true if you want buffs t
 RULE_BOOL(Zone, StateSaveBuffs, true, "Set to true if you want buffs to be saved on shutdown")
 RULE_INT(Zone, StateSaveClearDays, 7, "Clears state save data older than this many days")
 RULE_BOOL(Zone, StateSavingOnShutdown, true, "Set to true if you want zones to save state on shutdown (npcs, corpses, loot, entity variables, buffs etc.)")
-RULE_BOOL(Zone, EnableSpireLivePositions, false, "Allow local Spire to observe players, NPCs and corpses on demand in Sage")
-RULE_BOOL(Zone, EnableSpireLiveActions, false, "Allow local Spire to perform GM actions on visible Sage Live targets. Requires EnableSpireLivePositions")
+RULE_BOOL(Zone, EnableSpireLivePositions, false, "Allow Spire Game Editor to view live entities and inspect player inventories and NPC loot on demand")
+RULE_BOOL(Zone, EnableSpireLiveActions, false, "Allow Spire Game Editor to run GM commands, edit inventory and loot, and control zones. Requires EnableSpireLivePositions")
 RULE_INT(Zone, UpdateWhoTimer, 120, "Seconds between updates to /who list, CLE stale timer")
 RULE_CATEGORY_END()
 
