@@ -1074,7 +1074,7 @@ static void MarkLivePvp(std::unordered_map<uint16_t, LiveTarget> &players)
 	}
 	for (auto &[id, target] : players) {
 		auto *client = target.mob->CastToClient();
-		auto mark = [&](uint16_t other_id, const char *caster_name = nullptr) {
+		auto mark = [&players, client, &pvp_combat = target.pvp_combat](uint16_t other_id, const char *caster_name = nullptr) {
 			auto it = players.find(other_id);
 			if (it == players.end()) {
 				return;
@@ -1082,7 +1082,7 @@ static void MarkLivePvp(std::unordered_map<uint16_t, LiveTarget> &players)
 			auto *other = it->second.mob->CastToClient();
 			if (Spire::LivePvpPair(client, other) &&
 				(!caster_name || std::strncmp(other->GetName(), caster_name, sizeof(Buffs_Struct::caster_name)) == 0)) {
-				target.pvp_combat = it->second.pvp_combat = true;
+				pvp_combat = it->second.pvp_combat = true;
 			}
 		};
 		if (client->HasActiveMeleeSwing()) {
