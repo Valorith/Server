@@ -1667,6 +1667,60 @@ static Json::Value ApiLiveAction(EQ::Net::WebsocketServerConnection *connection,
 	return result("invalid");
 }
 
+static bool ValidateAugmentsForItem(
+	const EQ::ItemData *parent_item,
+	const std::array<uint32, 6> &augs,
+	Client *client = nullptr
+)
+{
+	const bool enforce_wearable = RuleB(Inventory, EnforceAugmentWear);
+	const bool enforce_restrictions = RuleB(Inventory, EnforceAugmentRestriction);
+	const bool enforce_usable = RuleB(Inventory, EnforceAugmentUsability);
+	const bool allow_invisible = RuleB(Items, SummonItemAllowInvisibleAugments);
+	uint32 classes = parent_item ? parent_item->Classes : 0;
+	uint32 races = parent_item ? parent_item->Races : 0;
+	uint32 slots = parent_item ? parent_item->Slots : 0;
+	for (int i = 0; i < 6; ++i) {
+		if (augs[i] == 0) {
+			continue;
+		}
+		if (!parent_item || !parent_item->IsClassCommon() || parent_item->AugType > 0) {
+			return false;
+		}
+		const auto slot_type = parent_item->AugSlotType[i];
+		if (slot_type < 1 || slot_type > 32) {
+			return false;
+		}
+		const auto *aug_data = database.GetItem(augs[i]);
+		if (!aug_data || !aug_data->IsClassCommon() || aug_data->AugType == 0) {
+			return false;
+		}
+		if (enforce_wearable) {
+			if (((1u << (slot_type - 1)) & aug_data->AugType) == 0) {
+				return false;
+			}
+			if (!allow_invisible && parent_item->AugSlotVisible[i] == 0) {
+				return false;
+			}
+		}
+		if (client && enforce_restrictions && client->IsAugmentRestricted(parent_item->ItemType, aug_data->AugRestrict)) {
+			return false;
+		}
+		if (enforce_usable) {
+			if (parent_item->Classes && !(classes &= aug_data->Classes)) {
+				return false;
+			}
+			if (parent_item->Races && !(races &= aug_data->Races)) {
+				return false;
+			}
+			if (parent_item->Slots && !(slots &= aug_data->Slots)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 static bool ReadAugmentsParam(const Json::Value &value, std::array<uint32, 6> &out)
 {
 	out.fill(0);
@@ -2146,7 +2200,7 @@ static Json::Value ApiLiveLootEdit(EQ::Net::WebsocketServerConnection *connectio
 			return result("invalid");
 		}
 		std::array<uint32, 6> augs{};
-		if (!ReadAugmentsParam(params["augments"], augs)) {
+		if (!ReadAugmentsParam(params["augments"], augs) || !ValidateAugmentsForItem(item_data, augs)) {
 			return result("invalid");
 		}
 		if (kind == Spire::Kind::NPC) {
@@ -2205,7 +2259,7 @@ static Json::Value ApiLiveLootEdit(EQ::Net::WebsocketServerConnection *connectio
 		}
 		const bool has_augments_param = !params["augments"].isNull();
 		std::array<uint32, 6> augs{};
-		if (has_augments_param && !ReadAugmentsParam(params["augments"], augs)) {
+		if (has_augments_param && (!ReadAugmentsParam(params["augments"], augs) || !ValidateAugmentsForItem(item_data, augs))) {
 			return result("invalid");
 		}
 		if (kind == Spire::Kind::NPC) {
@@ -2322,14 +2376,59 @@ static void SendLiveSlotDeletePacket(Client *client, int16 slot_id)
 	safe_delete(outapp);
 }
 
-static bool CanEquipLiveItem(Client *client, const EQ::ItemData *item, int16 slot_id)
+static bool IsLiveInstrument(const EQ::ItemData *item)
 {
-	// Match InventoryProfile::SwapItem without modifying the live slots
-	// or their evolving timers before the database commit.
-	return item && !item->IsClassBag() && Spire::CanEquipInSlot(slot_id, item->Slots) &&
-		item->IsEquipable(client->GetBaseRace(), client->GetBaseClass()) &&
-		(!client->GetDeity() || !item->Deity || (Deity::GetBitmask(client->GetDeity()) & item->Deity)) &&
-		client->GetLevel() >= item->ReqLevel;
+	if (!item) {
+		return false;
+	}
+	return item->ItemType == EQ::item::ItemTypeWindInstrument ||
+		item->ItemType == EQ::item::ItemTypeStringedInstrument ||
+		item->ItemType == EQ::item::ItemTypeBrassInstrument ||
+		item->ItemType == EQ::item::ItemTypePercussionInstrument;
+}
+
+static bool IsLiveWeapon(const EQ::ItemData *item)
+{
+	if (!item || !item->IsClassCommon()) {
+		return false;
+	}
+	if (item->ItemType == EQ::item::ItemTypeArrow && item->Damage != 0) {
+		return true;
+	}
+	return item->Damage != 0 && item->Delay != 0;
+}
+
+static bool CanEquipLiveItem(
+	Client *client,
+	const EQ::ItemData *item,
+	int16 slot_id,
+	const EQ::ItemData *opposing_hand_item
+)
+{
+	// Match InventoryProfile::SwapItem and AutoPutLootInInventory without
+	// modifying the live slots or their evolving timers before the DB commit.
+	if (!item || !item->IsClassCommon() || item->IsClassBag() ||
+		item->AugType > 0 || item->ItemType == EQ::item::ItemTypeAugmentation ||
+		!Spire::CanEquipInSlot(slot_id, item->Slots) ||
+		!item->IsEquipable(client->GetBaseRace(), client->GetBaseClass()) ||
+		(client->GetDeity() && item->Deity && !(Deity::GetBitmask(client->GetDeity()) & item->Deity)) ||
+		client->GetLevel() < item->ReqLevel) {
+		return false;
+	}
+	if (slot_id == EQ::invslot::slotPrimary && opposing_hand_item) {
+		if (item->IsType2HWeapon() || IsLiveInstrument(opposing_hand_item)) {
+			return false;
+		}
+	}
+	if (slot_id == EQ::invslot::slotSecondary) {
+		if (IsLiveWeapon(item) && !client->CanThisClassDualWield()) {
+			return false;
+		}
+		if (opposing_hand_item && (opposing_hand_item->IsType2HWeapon() || IsLiveInstrument(item))) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static void RefreshLiveInventory(Client *client, std::initializer_list<int16> slots)
@@ -2403,6 +2502,10 @@ static bool ValidateLiveItemAugments(
 	const char *&failure_status
 )
 {
+	if (!ValidateAugmentsForItem(parent_item, augs, client)) {
+		failure_status = "invalid";
+		return false;
+	}
 	std::vector<const EQ::ItemData *> lore_seen;
 	if (parent_item && parent_item->LoreFlag) {
 		lore_seen.push_back(parent_item);
@@ -2411,16 +2514,8 @@ static bool ValidateLiveItemAugments(
 		if (augs[i] == 0) {
 			continue;
 		}
-		if (!parent_item || !parent_item->IsClassCommon() || parent_item->AugType > 0 || parent_item->AugSlotType[i] == 0) {
-			failure_status = "invalid";
-			return false;
-		}
 		const auto *aug_data = database.GetItem(augs[i]);
-		if (!aug_data || !aug_data->IsClassCommon() || aug_data->AugType == 0) {
-			failure_status = "invalid";
-			return false;
-		}
-		if (aug_data->LoreFlag) {
+		if (aug_data && aug_data->LoreFlag) {
 			if (std::any_of(lore_seen.begin(), lore_seen.end(), [&](const EQ::ItemData *seen) {
 				return ItemsShareLore(seen, aug_data);
 			}) || HasLoreConflictExcludingSlot(client, aug_data, excluded_slot)) {
@@ -2490,6 +2585,7 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 		pp.silver = updated.silver;
 		pp.copper = updated.copper;
 		client->SendMoneyUpdate();
+		client->RecalcWeight();
 		return SerializePlayerInventory(client, true);
 	}
 
@@ -2522,14 +2618,33 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 			(dst ? dst->GetID() : 0u) != expected_to) {
 			return result("stale");
 		}
-		if (to_info.is_equipment && !CanEquipLiveItem(client, src->GetItem(), to_slot)) {
+		auto post_move_item = [&](int16 slot) -> const EQ::ItemData * {
+			if (slot == from_slot) {
+				return dst ? dst->GetItem() : nullptr;
+			}
+			if (slot == to_slot) {
+				return src ? src->GetItem() : nullptr;
+			}
+			const auto *existing_hand = inv.GetItem(slot);
+			return existing_hand ? existing_hand->GetItem() : nullptr;
+		};
+		auto opposing_for = [&](int16 slot) -> const EQ::ItemData * {
+			if (slot == EQ::invslot::slotPrimary) {
+				return post_move_item(EQ::invslot::slotSecondary);
+			}
+			if (slot == EQ::invslot::slotSecondary) {
+				return post_move_item(EQ::invslot::slotPrimary);
+			}
+			return nullptr;
+		};
+		if (to_info.is_equipment && !CanEquipLiveItem(client, src->GetItem(), to_slot, opposing_for(to_slot))) {
 			return result("invalid_slot");
 		}
 		if (to_info.is_bag_slot && !Spire::CanPlaceInContainer(src->IsClassBag(), src->GetItem()->Size, to_info.bag_size)) {
 			return result("invalid_slot");
 		}
 		if (dst && dst->GetItem()) {
-			if (from_info.is_equipment && !CanEquipLiveItem(client, dst->GetItem(), from_slot)) {
+			if (from_info.is_equipment && !CanEquipLiveItem(client, dst->GetItem(), from_slot, opposing_for(from_slot))) {
 				return result("invalid_slot");
 			}
 			if (from_info.is_bag_slot && !Spire::CanPlaceInContainer(dst->IsClassBag(), dst->GetItem()->Size, from_info.bag_size)) {
@@ -2671,8 +2786,13 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 		if (slot_info.is_cursor && item_data->IsClassBag()) {
 			return result("invalid_slot");
 		}
-		if (slot_info.is_equipment && !CanEquipLiveItem(client, item_data, slot_id)) {
-			return result("invalid_slot");
+		if (slot_info.is_equipment) {
+			const auto *other_hand = slot_id == EQ::invslot::slotPrimary
+				? inv.GetItem(EQ::invslot::slotSecondary)
+				: (slot_id == EQ::invslot::slotSecondary ? inv.GetItem(EQ::invslot::slotPrimary) : nullptr);
+			if (!CanEquipLiveItem(client, item_data, slot_id, other_hand ? other_hand->GetItem() : nullptr)) {
+				return result("invalid_slot");
+			}
 		}
 		if (slot_info.is_bag_slot && !Spire::CanPlaceInContainer(item_data->IsClassBag(), item_data->Size, slot_info.bag_size)) {
 			return result("invalid_slot");

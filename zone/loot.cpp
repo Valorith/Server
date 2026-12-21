@@ -458,7 +458,7 @@ bool NPC::ApplyLootDrop(
 			found_slot == EQ::invslot::slotSecondary &&
 			(
 				GetOwner() ||
-				(CanThisClassDualWield() && zone->random.Roll(NPC_DW_CHANCE)) ||
+				(CanThisClassDualWield() && (live_edit || zone->random.Roll(NPC_DW_CHANCE))) ||
 				item2->Damage == 0
 			) &&
 			(
@@ -534,6 +534,10 @@ bool NPC::ApplyLootDrop(
 
 	if (wear_change && outapp) {
 		if (equipment_slot != UINT8_MAX) {
+			entity_list.QueueClients(this, outapp);
+		} else if (live_edit && displaced && found_slot == EQ::invslot::slotSecondary) {
+			p_wear_change_struct->wear_slot_id = EQ::textures::weaponSecondary;
+			p_wear_change_struct->material     = d_melee_texture2;
 			entity_list.QueueClients(this, outapp);
 		}
 		safe_delete(outapp);
@@ -847,7 +851,7 @@ bool NPC::RemoveLootItemAt(size_t index, uint32 expected_item_id)
 		GetInv().DeleteItem(equip_slot);
 		const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(equip_slot);
 		if (EQ::textures::IsValidMaterial(material)) {
-			SendWearChange(material);
+			SendWearChange(material, nullptr, true);
 		}
 	}
 	RefreshLiveLootCombatState();
@@ -923,7 +927,7 @@ bool NPC::UpdateLootItemAt(
 		GetInv().DeleteItem(equip_slot);
 		const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(equip_slot);
 		if (EQ::textures::IsValidMaterial(material)) {
-			SendWearChange(material);
+			SendWearChange(material, nullptr, true);
 		}
 	}
 	RefreshLiveLootCombatState();
@@ -953,7 +957,7 @@ void NPC::ClearLootItemsWithWear()
 			GetInv().DeleteItem(item->equip_slot);
 			const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(item->equip_slot);
 			if (EQ::textures::IsValidMaterial(material)) {
-				SendWearChange(material);
+				SendWearChange(material, nullptr, true);
 			}
 			recalc = true;
 		}

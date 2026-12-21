@@ -235,6 +235,7 @@ class Positions {
 		bool combat;
 	};
 	std::unordered_map<uint16_t, Point> points;
+	std::string rows_buf;
 	Source baseline{};
 	Clock::time_point next_sample{};
 	uint32_t sequence = 0;
@@ -297,7 +298,9 @@ public:
 		// The websocket wrapper deep-copies and pretty-prints its JSON tree.
 		// Encode the hot array once, avoiding per-field allocations per moving
 		// actor. The relay validates and embeds this as JSON in its browser frame.
-		std::string rows = "[";
+		rows_buf.clear();
+		rows_buf.push_back('[');
+		auto &rows = rows_buf;
 		auto &removed = result["removed"] = Json::Value(Json::arrayValue);
 
 		visit([&](uint16_t id, Kind kind, float x, float y, float z, float heading,

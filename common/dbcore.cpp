@@ -460,5 +460,9 @@ MySQLRequestResult DBcore::QueryDatabaseMulti(const std::string &query)
 
 mysql::PreparedStmt DBcore::Prepare(std::string query)
 {
+	LockMutex lock(m_mutex);
+	if (pStatus != Connected && !m_checked_transaction) {
+		Open();
+	}
 	return mysql::PreparedStmt(*mysql, std::move(query), m_mutex);
 }

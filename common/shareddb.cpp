@@ -332,7 +332,7 @@ bool SharedDatabase::SaveInventoryChanges(uint32 char_id, std::initializer_list<
 	}
 
 	std::vector<InventoryRepository::Inventory> rows;
-	std::vector<std::pair<EQ::ItemInstance *, uint64>> assigned_unique_ids;
+	std::vector<std::pair<EQ::ItemInstance *, std::string>> assigned_unique_ids;
 	for (const auto &[slot, before, after] : slots) {
 		if (slot < 0 || (after && !after->GetItem())) {
 			return false;
@@ -343,7 +343,12 @@ bool SharedDatabase::SaveInventoryChanges(uint32 char_id, std::initializer_list<
 			if (slot >= EQ::invslot::EQUIPMENT_BEGIN && slot <= EQ::invslot::EQUIPMENT_END && after->GetItem()->Attuneable) {
 				row.instnodrop = 1;
 			}
-			if (!EnsureItemUniqueId(row.item_unique_id)) {
+			const bool already_reserved = !row.item_unique_id.empty() && std::any_of(
+				slots.begin(), slots.end(), [&](const auto &entry) {
+					return entry.before && entry.before->GetUniqueID() == row.item_unique_id;
+				}
+			);
+			if (!already_reserved && !EnsureItemUniqueId(row.item_unique_id)) {
 				return false;
 			}
 			assigned_unique_ids.emplace_back(after, row.item_unique_id);
