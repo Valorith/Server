@@ -23,6 +23,7 @@
 #include "common/eqemu_logsys.h"
 #include "common/mysql_stmt.h"
 #include "common/net/websocket_server.h"
+#include "common/spdat.h"
 #include "common/zone_store.h"
 #include "zone/client.h"
 #include "zone/corpse.h"
@@ -38,6 +39,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 
@@ -945,6 +947,7 @@ struct LiveTarget {
 	uint32_t npc_type = 0, spawn = 0, actions = 0;
 	Client *recovery_owner = nullptr;
 	uint32_t pet_owner = 0;
+	bool pvp_combat = false;
 
 	Spire::Identity Key() const
 	{
@@ -1027,6 +1030,69 @@ static LiveTarget DescribeLive(Corpse *corpse, bool manage, const LiveOwners *ow
 	return target;
 }
 
+// Ordinary players do not maintain a hate list for one another. Observe
+// existing swing, cast, projectile and DoT state only during a Live sample.
+// Defer the visible PvP candidates so a defender can precede its attacker.
+static void MarkLivePvp(std::unordered_map<uint16_t, LiveTarget> &players)
+{
+	if (players.size() < 2) {
+		return;
+	}
+	for (auto &[id, target] : players) {
+		auto *client = target.mob->CastToClient();
+		auto mark = [&](uint16_t other_id, const char *caster_name = nullptr) {
+			auto it = players.find(other_id);
+			if (it == players.end()) {
+				return;
+			}
+			auto *other = it->second.mob->CastToClient();
+			if (Spire::LivePvpPair(client, other) &&
+				(!caster_name || std::strncmp(other->GetName(), caster_name, sizeof(Buffs_Struct::caster_name)) == 0)) {
+				target.pvp_combat = it->second.pvp_combat = true;
+			}
+		};
+		if (client->HasActiveMeleeSwing()) {
+			mark(client->GetTarget()->GetID());
+		}
+		const auto spell = client->CastingSpellID();
+		if (client->IsCasting() && IsValidSpell(spell) && IsDetrimentalSpell(spell)) {
+			// Only these spells use the supplied client as the target.
+			// A beam, ring, caster AE or target-of-target can hit somebody else.
+			switch (spells[spell].target_type) {
+			case ST_Target:
+			case ST_TargetOptional:
+			case ST_Tap:
+			case ST_TargetAETap:
+			case ST_AETarget:
+				mark(client->CastingTargetID());
+				break;
+			default:
+				break;
+			}
+		}
+		if (client->HasProjectileAttack()) {
+			for (const auto &shot : client->GetProjectileAttacks()) {
+				if (shot.increment && (shot.skill == EQ::skills::SkillArchery ||
+					shot.skill == EQ::skills::SkillThrowing || (shot.skill == EQ::skills::SkillConjuration &&
+					IsValidSpell(shot.wpn_dmg) && IsDetrimentalSpell(shot.wpn_dmg)))) {
+					mark(shot.target_id);
+				}
+			}
+		}
+		// A buff can outlive the caster's runtime ID. Check the name too.
+		const auto *buffs = client->GetBuffs();
+		const auto slots = client->GetMaxTotalSlots();
+		for (int i = 0; buffs && i < slots; ++i) {
+			const auto &buff = buffs[i];
+			// Empty slots initialize spellid, but not the caster fields.
+			if (buff.spellid != SPELL_UNKNOWN && buff.client && buff.casterid &&
+				buff.casterid != id && IsDamageOverTimeSpell(buff.spellid)) {
+				mark(buff.casterid, buff.caster_name);
+			}
+		}
+	}
+}
+
 static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
 {
 	if (!IsLiveSource(connection, params) || !params["since"].isUInt()) {
@@ -1034,7 +1100,9 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 	}
 
 	auto result = LivePositions().Sample(RuleB(Zone, EnableSpireLivePositions), LiveSource(),
-		params["since"].asUInt(), std::chrono::steady_clock::now(), [](auto emit) {
+		params["since"].asUInt(), std::chrono::steady_clock::now(), [&params](auto emit) {
+			// Older Spire relays expect exactly 17 fields for a full actor.
+			const bool combat = params.isMember("combat") && params["combat"].isBool() && params["combat"].asBool();
 			const bool manage = RuleB(Zone, EnableSpireLiveActions);
 			// GetClientByCharID scans the client list. Index visible clients
 			// during the existing visit only when corpse actions are enabled.
@@ -1043,6 +1111,16 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 			if (index_owners) {
 				owners.reserve(entity_list.GetClientList().size());
 			}
+			const bool pvp = combat && zone->CanDoCombat() && entity_list.GetClientList().size() > 1;
+			std::unordered_map<uint16_t, LiveTarget> players;
+			auto send = [&](const LiveTarget &target) {
+				auto *mob = target.mob;
+				const auto &p = mob->GetPosition();
+				const uint8_t texture = target.kind == Spire::Kind::Player ? 0 : mob->GetTexture();
+				emit(mob->GetID(), target.kind, p.x, p.y, p.z, p.w, target.name, target.npc_type, target.spawn,
+					{mob->GetModel(), mob->GetGender(), texture, mob->GetSize(), mob->GetZOffset(), mob->GetLevel()},
+					target.Key(), target.actions, combat && (target.pvp_combat || Spire::InLiveCombat(mob, target.kind)));
+			};
 			auto visit = [&](const auto &list, auto describe) {
 				for (const auto &[key, entity] : list) {
 					const auto target = describe(entity);
@@ -1050,11 +1128,7 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 					if (!mob || (target.kind != Spire::Kind::Player && key != mob->GetID())) {
 						continue;
 					}
-					const auto &p = mob->GetPosition();
-					const uint8_t texture = target.kind == Spire::Kind::Player ? 0 : mob->GetTexture();
-					emit(mob->GetID(), target.kind, p.x, p.y, p.z, p.w, target.name, target.npc_type, target.spawn,
-						{mob->GetModel(), mob->GetGender(), texture, mob->GetSize(), mob->GetZOffset(), mob->GetLevel()},
-						target.Key(), target.actions);
+					send(target);
 				}
 			};
 			visit(entity_list.GetClientList(), [&](Client *c) {
@@ -1062,8 +1136,16 @@ static Json::Value ApiGetLivePositions(EQ::Net::WebsocketServerConnection *conne
 				if (index_owners && target.mob && c->AccountID()) {
 					owners.emplace(c->CharacterID(), c);
 				}
+				if (pvp && target.mob && (c->GetPVP() || c->IsDueling())) {
+					players.emplace(c->GetID(), target);
+					return LiveTarget{};
+				}
 				return target;
 			});
+			MarkLivePvp(players);
+			for (const auto &[id, target] : players) {
+				send(target);
+			}
 			visit(entity_list.GetNPCList(), [&](NPC *n) { return DescribeLive(n, manage); });
 			visit(entity_list.GetCorpseList(), [&](Corpse *c) { return DescribeLive(c, manage, &owners); });
 		});

@@ -16,7 +16,7 @@
 namespace Spire {
 enum class Kind { Player, NPC, Pet, NPCCorpse, PlayerCorpse };
 
-// Sent once with the actor, then only when the available actions change.
+// Sent with actor metadata. Combat is separate from this permission mask.
 // The zone rechecks every condition when an action is requested.
 enum Action : uint32_t {
 	Move = 1, Heal = 2, Kill = 4, Depop = 8, Kick = 16, Ban = 32,
@@ -182,6 +182,33 @@ struct Source {
 	bool operator==(const Source &) const = default;
 };
 
+// Match the client-versus-client rules without calling IsAttackAllowed,
+// which can change owner state. Both endpoints must be in the visible set.
+template<typename Client>
+bool LivePvpPair(const Client *a, const Client *b)
+{
+	return a && b && a != b && ((a->GetPVP() && b->GetPVP()) ||
+		(a->IsDueling() && b->IsDueling() &&
+			a->GetDuelTarget() == b->GetID() && b->GetDuelTarget() == a->GetID()));
+}
+
+// The same engagement checks used by raid members. Players appear on an
+// attacker's hate list even when they don't have one of their own. Both
+// checks are constant time and neither requires walking another mob list.
+template<typename Actor>
+bool InLiveCombat(Actor *actor, Kind kind)
+{
+	switch (kind) {
+	case Kind::Player:
+		return actor->CastToClient()->GetAggroCount() || actor->IsEngaged();
+	case Kind::NPC:
+	case Kind::Pet:
+		return actor->IsEngaged();
+	default:
+		return false;
+	}
+}
+
 // Only called by the zone API on its event loop. No entity pointers, tick
 // hooks, timers, or per-viewer copies. Spire shares one cursor per instance.
 class Positions {
@@ -194,6 +221,7 @@ class Positions {
 		Appearance appearance;
 		Identity identity;
 		uint32_t token, actions;
+		bool combat;
 	};
 	std::unordered_map<uint16_t, Point> points;
 	Source baseline{};
@@ -263,7 +291,7 @@ public:
 
 		visit([&](uint16_t id, Kind kind, float x, float y, float z, float heading,
 			const char *name, uint32_t npc_type_id, uint32_t spawn_id, Appearance appearance,
-			Identity identity = {}, uint32_t actions = 0) {
+			Identity identity = {}, uint32_t actions = 0, bool combat = false) {
 			if (!id || !name || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
 				!std::isfinite(heading) || !std::isfinite(appearance.size) || !std::isfinite(appearance.z_offset)) {
 				return;
@@ -272,7 +300,8 @@ public:
 			auto &p = it->second;
 			const bool same_actor = !added && p.kind == kind && p.identity == identity &&
 				p.npc_type_id == npc_type_id && p.spawn_id == spawn_id && p.name == name;
-			const bool motion_only = !full && same_actor && p.appearance == appearance && p.actions == actions;
+			const bool motion_only = !full && same_actor && p.appearance == appearance &&
+				p.actions == actions && p.combat == combat;
 			p.seen = sequence;
 			if (motion_only && p.x == x && p.y == y && p.z == z && p.heading == heading) {
 				return;
@@ -292,11 +321,13 @@ public:
 				++serial;
 			}
 			const auto token = same_actor ? p.token : serial;
-			p = {kind, x, y, z, heading, name, npc_type_id, spawn_id, sequence, appearance, identity, token, actions};
-			fmt::format_to(std::back_inserter(rows), "[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
+			p = {kind, x, y, z, heading, name, npc_type_id, spawn_id, sequence, appearance, identity, token, actions, combat};
+			// Keep all idle rows and five-field motion deltas byte-compatible.
+			// A normal metadata row clears the previous combat flag.
+			fmt::format_to(std::back_inserter(rows), "[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}{}]",
 				id, static_cast<int>(kind), x, y, z, heading, Json::valueToQuotedString(name), npc_type_id, spawn_id,
 				appearance.model, appearance.gender, appearance.texture, appearance.size, appearance.z_offset,
-				appearance.level, token, actions);
+				appearance.level, token, actions, combat ? ",1" : "");
 		});
 
 		rows += ']';

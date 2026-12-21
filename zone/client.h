@@ -567,6 +567,19 @@ public:
 
 	bool AutoAttackEnabled() const { return auto_attack; }
 	bool AutoFireEnabled() const { return auto_fire; }
+	// The attack timer advances even on failed range checks. A swing
+	// starts its animation in the same zone tick as a successful attempt.
+	bool HasActiveMeleeSwing()
+	{
+		if (!auto_attack || !GetTarget() || aa_los_them_mob != GetTarget() || !los_status || !los_status_facing) {
+			return false;
+		}
+		const auto swing = attack_anim_timer.GetStartTime();
+		return (attack_timer.Enabled() && attack_timer.GetStartTime() == swing && attack_timer.GetRemainingTime()) ||
+			(attack_dw_timer.Enabled() && attack_dw_timer.GetStartTime() == swing && attack_dw_timer.GetRemainingTime());
+	}
+	uint16 CastingTargetID() const { return casting_spell_targetid; }
+	const auto &GetProjectileAttacks() const { return ProjectileAtk; }
 
 	bool ChangeFirstName(const std::string in_firstname,const std::string gmname);
 	bool ChangeFirstName(const std::string in_firstname);

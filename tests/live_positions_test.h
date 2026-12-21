@@ -12,6 +12,9 @@ public:
 		TEST_ADD(LivePositionsTest::TracksMovementReuseAndRemoval);
 		TEST_ADD(LivePositionsTest::RecycledZoneRequiresSnapshot);
 		TEST_ADD(LivePositionsTest::StationaryNpcLevelChange);
+		TEST_ADD(LivePositionsTest::CombatSignals);
+		TEST_ADD(LivePositionsTest::PvpRequiresEligibleOpponents);
+		TEST_ADD(LivePositionsTest::StationaryCombatTransitions);
 		TEST_ADD(LivePositionsTest::RechecksLiveTarget);
 		TEST_ADD(LivePositionsTest::TracksCorpseAndPermissions);
 		TEST_ADD(LivePositionsTest::DistinguishesRecoveryFromModeration);
@@ -67,6 +70,82 @@ private:
 			since = frame["seq"].asUInt();
 			now += 200ms;
 		}
+	}
+
+	void CombatSignals() {
+		struct Actor {
+			bool engaged = false;
+			int aggro = 0;
+			int calls = 0;
+			bool IsEngaged() { return engaged; }
+			Actor *CastToClient() { ++calls; return this; }
+			int GetAggroCount() { return aggro; }
+		} mob;
+		using Spire::Kind;
+		TEST_ASSERT(!Spire::InLiveCombat(&mob, Kind::Player));
+		mob.aggro = 1;
+		TEST_ASSERT(Spire::InLiveCombat(&mob, Kind::Player));
+		TEST_ASSERT(!Spire::InLiveCombat(&mob, Kind::NPC));
+		mob.aggro = 0;
+		mob.engaged = true;
+		TEST_ASSERT(Spire::InLiveCombat(&mob, Kind::Player));
+		TEST_ASSERT(Spire::InLiveCombat(&mob, Kind::NPC));
+		TEST_ASSERT(Spire::InLiveCombat(&mob, Kind::Pet));
+		TEST_ASSERT(!Spire::InLiveCombat(&mob, Kind::PlayerCorpse));
+		TEST_ASSERT(!Spire::InLiveCombat(&mob, Kind::NPCCorpse));
+		TEST_ASSERT(mob.calls == 3);
+	}
+
+	void PvpRequiresEligibleOpponents() {
+		struct Player {
+			uint16_t id, opponent;
+			bool accepted = false, pvp = false;
+			uint16_t GetID() const { return id; }
+			uint16_t GetDuelTarget() const { return opponent; }
+			bool IsDueling() const { return accepted; }
+			bool GetPVP() const { return pvp; }
+		};
+		Player a{7, 8}, b{8, 7};
+		TEST_ASSERT(!Spire::LivePvpPair(&a, &b)); // pending invitation
+		a.accepted = true;
+		TEST_ASSERT(!Spire::LivePvpPair(&a, &b));
+		b.accepted = true;
+		TEST_ASSERT(Spire::LivePvpPair(&a, &b));
+		b.opponent = 9;
+		TEST_ASSERT(!Spire::LivePvpPair(&a, &b));
+		b.pvp = true;
+		TEST_ASSERT(!Spire::LivePvpPair(&a, &b));
+		a.pvp = true;
+		TEST_ASSERT(Spire::LivePvpPair(&a, &b));
+		TEST_ASSERT(!Spire::LivePvpPair(&a, &a));
+	}
+
+	void StationaryCombatTransitions() {
+		using namespace std::chrono_literals;
+		Spire::Positions positions;
+		auto now = Clock::now();
+		uint32_t since = 0;
+		auto sample = [&](bool combat, float x = 1) {
+			const auto frame = positions.Sample(true, {4, 0, 0}, since, now, [&](auto emit) {
+				emit(1, Spire::Kind::NPC, x, 2, 3, 4, "Scout", 10, 27, {1, 0, 0, 6, 3}, {42, 10, 27},
+					Spire::Heal, combat);
+			});
+			since = frame["seq"].asUInt();
+			now += 200ms;
+			return Changes(frame);
+		};
+		const auto idle = sample(false);
+		TEST_ASSERT(idle[0].size() == 17);
+		const auto fighting = sample(true);
+		TEST_ASSERT(fighting[0].size() == 18 && fighting[0][17].asUInt() == 1);
+		TEST_ASSERT(fighting[0][15] == idle[0][15] && fighting[0][16] == idle[0][16]);
+		TEST_ASSERT(sample(true).empty());
+		TEST_ASSERT(sample(true, 4)[0].size() == 5);
+		since = 0;
+		TEST_ASSERT(sample(true, 4)[0][17].asUInt() == 1);
+		const auto cleared = sample(false, 4);
+		TEST_ASSERT(cleared[0].size() == 17 && cleared[0][15] == idle[0][15]);
+		TEST_ASSERT(sample(false, 4).empty());
 	}
 
 	void RechecksLiveTarget() {
