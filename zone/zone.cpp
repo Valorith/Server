@@ -86,15 +86,17 @@ static const std::string &StartupRuleset()
 	return name;
 }
 
-static bool RestoreWorkerRules()
+static bool LoadWorkerRules(const std::string &ruleset)
 {
-	// A matching ID alone cannot prove a clean load. LoadRules can change
-	// it before failing and runtime overrides do not change it at all.
+	// Neither default rows nor named overrides necessarily cover every rule
+	// changed by the previous zone.
 	auto *rules = RuleManager::Instance();
 	rules->ResetRules(true);
-	restore_worker_rules = !rules->LoadRules(&database, StartupRuleset(), false);
+	// LoadRules can change the active ID and apply defaults before failing.
+	// Require a clean startup load before the next boot can trust that ID.
+	restore_worker_rules = !rules->LoadRules(&database, ruleset, false);
 	if (restore_worker_rules) {
-		LogError("Failed to restore worker ruleset [{}]", StartupRuleset());
+		LogError("Failed to load worker ruleset [{}]", ruleset);
 		return false;
 	}
 	ZoneEventScheduler::Instance()->ReapplyActiveRules();
@@ -116,7 +118,7 @@ bool Zone::Bootup(uint32 iZoneID, uint32 iInstanceID, bool is_static) {
 
 	LogInfo("Booting [{}] ([{}]:[{}])", zonename, iZoneID, iInstanceID);
 
-	if (restore_worker_rules && !RestoreWorkerRules()) {
+	if (restore_worker_rules && !LoadWorkerRules(StartupRuleset())) {
 		worldserver.SetZoneData(0);
 		return false;
 	}
@@ -1200,16 +1202,12 @@ bool Zone::Init(bool is_static) {
 	const auto &startup_ruleset = StartupRuleset();
 	if (rules->GetActiveRulesetID() != default_ruleset) {
 		const auto zone_ruleset = RuleSetsRepository::GetRuleSetName(database, default_ruleset);
-		if (zone_ruleset.empty() && rules->GetActiveRuleset() != startup_ruleset && !RestoreWorkerRules()) {
+		if (zone_ruleset.empty()) {
+			if (rules->GetActiveRuleset() != startup_ruleset && !LoadWorkerRules(startup_ruleset)) {
+				return false;
+			}
+		} else if (!LoadWorkerRules(zone_ruleset)) {
 			return false;
-		}
-
-		if (!zone_ruleset.empty()) {
-			// A named set loads default rows and its own overrides. Neither
-			// necessarily defines every rule the previous zone changed.
-			rules->ResetRules(true);
-			rules->LoadRules(&database, zone_ruleset, false);
-			ZoneEventScheduler::Instance()->ReapplyActiveRules();
 		}
 	}
 
