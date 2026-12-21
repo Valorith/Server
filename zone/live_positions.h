@@ -107,6 +107,16 @@ constexpr bool CanEquipInSlot(int16_t slot_id, uint32_t item_slots_mask)
 	return slot_id >= 0 && slot_id <= 22 && (item_slots_mask & (1u << static_cast<uint32_t>(slot_id))) != 0;
 }
 
+// Database value 32767 is decoded as -1 on login. Permit that sentinel
+// only when retaining an existing unlimited, non-stackable item.
+constexpr bool ValidInventoryCharges(int charges, bool stackable, int stack_size, int previous = 0)
+{
+	if (charges < 0) {
+		return !stackable && charges == -1 && previous == -1;
+	}
+	return charges < INT16_MAX && (!stackable || (charges >= 1 && charges <= stack_size));
+}
+
 constexpr bool CanPlaceInContainer(bool item_is_bag, uint8_t item_size, uint8_t bag_size)
 {
 	return !item_is_bag && item_size <= bag_size;

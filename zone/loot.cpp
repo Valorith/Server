@@ -276,18 +276,93 @@ void NPC::AddLootDrop(
 	uint32 augment_six
 )
 {
+	ApplyLootDrop(item2, loot_drop, wear_change,
+		{augment_one, augment_two, augment_three, augment_four, augment_five, augment_six}, false);
+}
+
+bool NPC::AddLiveLootItem(
+	const EQ::ItemData *item,
+	uint16 charges,
+	bool equip_item,
+	const std::array<uint32, 6> &augments
+)
+{
+	auto drop = LootdropEntriesRepository::NewNpcEntity();
+	drop.item_charges = charges;
+	drop.equip_item = equip_item;
+	return ApplyLootDrop(item, drop, equip_item, augments, true);
+}
+
+bool NPC::ApplyLootDrop(
+	const EQ::ItemData *item2,
+	const LootdropEntriesRepository::LootdropEntries &loot_drop,
+	bool wear_change,
+	const std::array<uint32, 6> &augments,
+	bool live_edit,
+	LootItem *existing
+)
+{
 	if (m_resumed_from_zone_suspend) {
 		LogZoneState("NPC [{}] is resuming from zone suspend, skipping", GetCleanName());
-		return;
+		return false;
 	}
 
 	if (!item2) {
-		return;
+		return false;
 	}
 
-	auto item = new LootItem;
+	auto inst = std::unique_ptr<EQ::ItemInstance>(database.CreateItem(
+		item2->ID, loot_drop.item_charges, augments[0], augments[1], augments[2], augments[3], augments[4], augments[5]
+	));
+	if (!inst) {
+		return false;
+	}
 
-	if (EQEmuLogSys::Instance()->log_settings[Logs::Loot].is_category_enabled == 1) {
+	// Prefer the first empty slot, then the last upgrade by AC and HP.
+	int found_slot = INVALID_INDEX;
+	if (loot_drop.equip_item > 0 && !item2->NoPet) {
+		for (int i = EQ::invslot::EQUIPMENT_BEGIN; i <= EQ::invslot::EQUIPMENT_END; ++i) {
+			const uint32 slots = 1u << i;
+			if (!(item2->Slots & slots)) {
+				continue;
+			}
+			if (!equipment[i]) {
+				found_slot = i;
+				break;
+			}
+			const auto *compitem = database.GetItem(equipment[i]);
+			if (!compitem || item2->AC < compitem->AC || (item2->AC == compitem->AC && item2->HP <= compitem->HP)) {
+				continue;
+			}
+			if (item2->Slots != slots || GetItem(i)) {
+				found_slot = i;
+			}
+		}
+	}
+
+	const bool found = found_slot != INVALID_INDEX;
+	LootItem *displaced = nullptr;
+	if (found && equipment[found_slot] && (live_edit || item2->Slots == (1u << found_slot))) {
+		displaced = GetItem(found_slot);
+	}
+
+	// A Live equip request must succeed before changing any loot, wear or weapon state.
+	// Ordinary loot rolls still keep an item even when the NPC cannot equip it.
+	if (live_edit && loot_drop.equip_item > 0) {
+		if (!found) {
+			return false;
+		}
+		const auto *worn = GetInv().GetItem(found_slot);
+		if ((displaced ? displaced->item_id : 0) != equipment[found_slot] ||
+			(worn ? worn->GetID() : 0) != equipment[found_slot] ||
+			GetInv().PutItem(found_slot, *inst) != found_slot) {
+			return false;
+		}
+	}
+
+	auto *item = existing ? existing : new LootItem{};
+
+	if (!existing && EQEmuLogSys::Instance()->log_settings[Logs::Loot].is_category_enabled == 1) {
 		EQ::SayLinkEngine linker;
 		linker.SetLinkType(EQ::saylink::SayLinkItemData);
 		linker.SetItemData(item2);
@@ -315,20 +390,22 @@ void NPC::AddLootDrop(
 		p_wear_change_struct->material = 0;
 	}
 
-	item->item_id           = item2->ID;
-	item->charges           = loot_drop.item_charges;
-	item->aug_1             = augment_one;
-	item->aug_2             = augment_two;
-	item->aug_3             = augment_three;
-	item->aug_4             = augment_four;
-	item->aug_5             = augment_five;
-	item->aug_6             = augment_six;
-	item->attuned           = false;
-	item->trivial_min_level = loot_drop.trivial_min_level;
-	item->trivial_max_level = loot_drop.trivial_max_level;
-	item->equip_slot        = EQ::invslot::SLOT_INVALID;
+	if (!existing) {
+		item->item_id           = item2->ID;
+		item->trivial_min_level = loot_drop.trivial_min_level;
+		item->trivial_max_level = loot_drop.trivial_max_level;
+		item->lootdrop_id       = loot_drop.lootdrop_id;
+		item->equip_slot        = EQ::invslot::SLOT_INVALID;
+	}
+	item->charges = loot_drop.item_charges;
+	item->aug_1   = augments[0];
+	item->aug_2   = augments[1];
+	item->aug_3   = augments[2];
+	item->aug_4   = augments[3];
+	item->aug_5   = augments[4];
+	item->aug_6   = augments[5];
 
-	// unsure if required to equip, YOLO for now
+	// NPC archery counts bows and arrows anywhere in loot, even when unworn.
 	if (item2->ItemType == EQ::item::ItemTypeBow) {
 		SetBowEquipped(true);
 	}
@@ -337,86 +414,13 @@ void NPC::AddLootDrop(
 		SetArrowEquipped(true);
 	}
 
-	bool found = false; // track if we found an empty slot we fit into
-
-	int found_slot = INVALID_INDEX; // for multi-slot items
-
-	auto *inst = database.CreateItem(
-		item2->ID,
-		loot_drop.item_charges,
-		augment_one,
-		augment_two,
-		augment_three,
-		augment_four,
-		augment_five,
-		augment_six
-	);
-
-	if (!inst) {
-		return;
-	}
-
+	uint8 equipment_slot = UINT8_MAX;
 	if (loot_drop.equip_item > 0) {
-		uint8              equipment_slot = UINT8_MAX;
-		const EQ::ItemData *compitem      = nullptr;
-
-		// Equip rules are as follows:
-		// If the item has the NoPet flag set it will not be equipped.
-		// An empty slot takes priority. The first empty one that an item can
-		// fit into will be the one picked for the item.
-		// AC is the primary choice for which item gets picked for a slot.
-		// If AC is identical HP is considered next.
-		// If an item can fit into multiple slots we'll pick the last one where
-		// it is an improvement.
-
-		if (!item2->NoPet) {
-			for (int i = EQ::invslot::EQUIPMENT_BEGIN; !found && i <= EQ::invslot::EQUIPMENT_END; i++) {
-				const uint32 slots = (1 << i);
-				if (item2->Slots & slots) {
-					if (equipment[i]) {
-						compitem = database.GetItem(equipment[i]);
-						if (!compitem) {
-							continue;
-						}
-
-						if (item2->AC > compitem->AC || (item2->AC == compitem->AC && item2->HP > compitem->HP)) {
-							// item would be an upgrade
-							// check if we're multi-slot, if yes then we have to keep
-							// looking in case any of the other slots we can fit into are empty.
-							if (item2->Slots != slots) {
-								found_slot = i;
-							}
-							else {
-								// Unequip old item
-								auto *old_item = GetItem(i);
-								if (!old_item) {
-									continue;
-								}
-
-								old_item->equip_slot = EQ::invslot::SLOT_INVALID;
-
-								equipment[i] = item2->ID;
-
-								found_slot = i;
-								found      = true;
-							}
-						}
-					}
-					else {
-						equipment[i] = item2->ID;
-
-						found_slot = i;
-						found      = true;
-					}
-				}
+		if (found) {
+			if (displaced) {
+				displaced->equip_slot = EQ::invslot::SLOT_INVALID;
 			}
-		}
-
-		// Possible slot was found but not selected. Pick it now.
-		if (!found && found_slot >= 0) {
 			equipment[found_slot] = item2->ID;
-
-			found = true;
 		}
 
 		uint32 equipment_material;
@@ -503,23 +507,28 @@ void NPC::AddLootDrop(
 		}
 	}
 
-	if (found_slot != INVALID_INDEX) {
+	if (found && !live_edit) {
 		GetInv().PutItem(found_slot, *inst);
 	}
 
-	if (parse->HasQuestSub(GetNPCTypeID(), EVENT_LOOT_ADDED)) {
-		std::vector<std::any> args = {inst};
-		parse->EventNPC(EVENT_LOOT_ADDED, this, nullptr, "", 0, &args);
+	if (!existing) {
+		if (parse->HasQuestSub(GetNPCTypeID(), EVENT_LOOT_ADDED)) {
+			std::vector<std::any> args = {inst.get()};
+			parse->EventNPC(EVENT_LOOT_ADDED, this, nullptr, "", 0, &args);
+		}
+		m_loot_items.push_back(item);
 	}
 
-	item->lootdrop_id = loot_drop.lootdrop_id;
-	m_loot_items.push_back(item);
-
+	if (live_edit) {
+		RefreshLiveLootCombatState(
+			found_slot == EQ::invslot::slotSecondary && equipment_slot != EQ::textures::weaponSecondary
+		);
+	}
 	if (found) {
 		CalcBonuses();
 	}
 
-	if (IsRecordLootStats()) {
+	if (!existing && IsRecordLootStats()) {
 		m_rolled_items.emplace_back(item->item_id);
 	}
 
@@ -534,7 +543,7 @@ void NPC::AddLootDrop(
 		SendAppearancePacket(AppearanceType::Light, GetActiveLightType());
 	}
 
-	safe_delete(inst);
+	return true;
 }
 
 void NPC::AddItem(const EQ::ItemData *item, uint16 charges, bool equip_item)
@@ -779,9 +788,44 @@ void NPC::ClearLootItems()
 	}
 }
 
+void NPC::RefreshLiveLootCombatState(bool secondary_rejected)
+{
+	bool bow = false;
+	bool arrow = false;
+	for (const auto *loot : m_loot_items) {
+		const auto *item = loot ? database.GetItem(loot->item_id) : nullptr;
+		if (!item) {
+			continue;
+		}
+		bow |= item->ItemType == EQ::item::ItemTypeBow;
+		arrow |= item->ItemType == EQ::item::ItemTypeArrow;
+		if (bow && arrow) {
+			break;
+		}
+	}
+	SetBowEquipped(bow);
+	SetArrowEquipped(arrow);
+
+	const auto *primary = database.GetItem(equipment[EQ::invslot::slotPrimary]);
+	const auto *secondary = database.GetItem(equipment[EQ::invslot::slotSecondary]);
+	const bool primary_weapon = primary && primary->Damage > 0;
+	SetFacestab(primary_weapon && !RuleB(Combat, ClassicNPCBackstab));
+	// CalcBonuses can skip item bonuses for non-pets, but its attack timers still need this flag.
+	SetTwoHanderEquipped(primary && primary->IsType2HWeapon());
+
+	// ApplyLootDrop grants weapon states. Revoke stale bits without rerolling the offhand check.
+	if (!primary_weapon && (GetPlayerState() & static_cast<uint32>(PlayerState::PrimaryWeaponEquipped))) {
+		SendRemovePlayerState(PlayerState::PrimaryWeaponEquipped);
+	}
+	if ((secondary_rejected || !secondary || !secondary->Damage) &&
+		(GetPlayerState() & static_cast<uint32>(PlayerState::SecondaryWeaponEquipped))) {
+		SendRemovePlayerState(PlayerState::SecondaryWeaponEquipped);
+	}
+}
+
 bool NPC::RemoveLootItemAt(size_t index, uint32 expected_item_id)
 {
-	if (index >= m_loot_items.size()) {
+	if (IsResumedFromZoneSuspend() || index >= m_loot_items.size()) {
 		return false;
 	}
 	auto it = m_loot_items.begin();
@@ -794,13 +838,18 @@ bool NPC::RemoveLootItemAt(size_t index, uint32 expected_item_id)
 	m_loot_items.erase(it);
 	safe_delete(item);
 
-	if (equip_slot >= EQ::invslot::EQUIPMENT_BEGIN && equip_slot <= EQ::invslot::EQUIPMENT_END) {
+	const bool was_equipped = equip_slot >= EQ::invslot::EQUIPMENT_BEGIN && equip_slot <= EQ::invslot::EQUIPMENT_END &&
+		equipment[equip_slot] == expected_item_id;
+	if (was_equipped) {
 		equipment[equip_slot] = 0;
 		GetInv().DeleteItem(equip_slot);
 		const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(equip_slot);
-		if (material != EQ::textures::materialInvalid) {
+		if (EQ::textures::IsValidMaterial(material)) {
 			SendWearChange(material);
 		}
+	}
+	RefreshLiveLootCombatState();
+	if (was_equipped) {
 		CalcBonuses();
 	}
 
@@ -819,7 +868,7 @@ bool NPC::UpdateLootItemAt(
 	const std::array<uint32, 6> &augments
 )
 {
-	if (index >= m_loot_items.size()) {
+	if (IsResumedFromZoneSuspend() || index >= m_loot_items.size()) {
 		return false;
 	}
 	auto it = m_loot_items.begin();
@@ -829,13 +878,32 @@ bool NPC::UpdateLootItemAt(
 		return false;
 	}
 
+	const auto *item_data = database.GetItem(expected_item_id);
+	if (!item_data) {
+		return false;
+	}
 	const bool was_equipped = item->equip_slot >= EQ::invslot::EQUIPMENT_BEGIN &&
 		item->equip_slot <= EQ::invslot::EQUIPMENT_END;
+	if (was_equipped) {
+		const auto *worn = GetInv().GetItem(item->equip_slot);
+		if (equipment[item->equip_slot] != expected_item_id || !worn || worn->GetID() != expected_item_id) {
+			return false;
+		}
+	}
 	if (equip_item && !was_equipped) {
-		m_loot_items.erase(it);
-		safe_delete(item);
-		AddItem(expected_item_id, charges, true, augments[0], augments[1], augments[2], augments[3], augments[4], augments[5]);
-		return true;
+		// Keep the same entry, including its lootdrop and level restrictions.
+		auto drop = LootdropEntriesRepository::NewNpcEntity();
+		drop.item_charges = charges;
+		drop.equip_item = 1;
+		return ApplyLootDrop(item_data, drop, true, augments, true, item);
+	}
+	if (was_equipped && equip_item) {
+		auto inst = std::unique_ptr<EQ::ItemInstance>(database.CreateItem(
+			item_data, charges, augments[0], augments[1], augments[2], augments[3], augments[4], augments[5]
+		));
+		if (!inst || GetInv().PutItem(item->equip_slot, *inst) != item->equip_slot) {
+			return false;
+		}
 	}
 
 	item->charges = charges;
@@ -852,26 +920,13 @@ bool NPC::UpdateLootItemAt(
 		equipment[equip_slot]  = 0;
 		GetInv().DeleteItem(equip_slot);
 		const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(equip_slot);
-		if (material != EQ::textures::materialInvalid) {
+		if (EQ::textures::IsValidMaterial(material)) {
 			SendWearChange(material);
 		}
+	}
+	RefreshLiveLootCombatState();
+	if (was_equipped) {
 		CalcBonuses();
-	} else if (was_equipped) {
-		auto *inst = database.CreateItem(
-			expected_item_id,
-			charges,
-			augments[0],
-			augments[1],
-			augments[2],
-			augments[3],
-			augments[4],
-			augments[5]
-		);
-		if (inst) {
-			GetInv().PutItem(item->equip_slot, *inst);
-			safe_delete(inst);
-			CalcBonuses();
-		}
 	}
 
 	UpdateEquipmentLight();
@@ -883,6 +938,9 @@ bool NPC::UpdateLootItemAt(
 
 void NPC::ClearLootItemsWithWear()
 {
+	if (IsResumedFromZoneSuspend()) {
+		return;
+	}
 	bool recalc = false;
 	for (LootItem *item : m_loot_items) {
 		if (!item) {
@@ -892,7 +950,7 @@ void NPC::ClearLootItemsWithWear()
 			equipment[item->equip_slot] = 0;
 			GetInv().DeleteItem(item->equip_slot);
 			const uint8 material = EQ::InventoryProfile::CalcMaterialFromSlot(item->equip_slot);
-			if (material != EQ::textures::materialInvalid) {
+			if (EQ::textures::IsValidMaterial(material)) {
 				SendWearChange(material);
 			}
 			recalc = true;
@@ -900,6 +958,7 @@ void NPC::ClearLootItemsWithWear()
 		safe_delete(item);
 	}
 	m_loot_items.clear();
+	RefreshLiveLootCombatState();
 	if (recalc) {
 		CalcBonuses();
 	}

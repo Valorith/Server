@@ -211,6 +211,7 @@ public:
 	void AddLootDropTable(uint32 lootdrop_id, uint8 drop_limit, uint8 min_drop);
 	void CheckGlobalLootTables();
 	void RemoveItem(uint32 item_id, uint16 quantity = 0, uint16 slot = 0);
+	bool AddLiveLootItem(const EQ::ItemData *item, uint16 charges, bool equip_item, const std::array<uint32, 6> &augments);
 	bool RemoveLootItemAt(size_t index, uint32 expected_item_id);
 	bool UpdateLootItemAt(size_t index, uint32 expected_item_id, uint16 charges, bool equip_item, const std::array<uint32, 6> &augments);
 	void CheckTrivialMinMaxLevelDrop(Mob *killer);
@@ -802,6 +803,16 @@ public:
 	const Handin GetHandin() { return m_hand_in; }
 
 private:
+	bool ApplyLootDrop(
+		const EQ::ItemData *item,
+		const LootdropEntriesRepository::LootdropEntries &loot_drop,
+		bool wear_change,
+		const std::array<uint32, 6> &augments,
+		bool live_edit,
+		LootItem *existing = nullptr
+	);
+	void RefreshLiveLootCombatState(bool secondary_rejected = false);
+
 	uint32              m_loottable_id;
 	bool                m_skip_global_loot;
 	bool                m_skip_auto_scale;

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "common/inventory_profile.h"
 #include "common/spire_play.h"
+#include "common/textures.h"
 #include "zone/live_positions.h"
 #include "cppunit/cpptest.h"
 #include <limits>
@@ -26,9 +28,22 @@ public:
 		TEST_ADD(LivePositionsTest::TracksOnlineClientsAfterHover);
 		TEST_ADD(LivePositionsTest::RejectsRecycledIncarnations);
 		TEST_ADD(LivePositionsTest::ValidatesLiveInspectAndInventoryHelpers);
+		TEST_ADD(LivePositionsTest::RefreshesOnlyVisibleEquipmentMaterials);
 	}
 
 private:
+	void RefreshesOnlyVisibleEquipmentMaterials() {
+		const auto visible = [](int16 slot) {
+			return EQ::textures::IsValidMaterial(EQ::InventoryProfile::CalcMaterialFromSlot(slot));
+		};
+		TEST_ASSERT(visible(EQ::invslot::slotHead));
+		TEST_ASSERT(visible(EQ::invslot::slotSecondary));
+		TEST_ASSERT(!visible(EQ::invslot::slotNeck));
+		TEST_ASSERT(!visible(EQ::invslot::slotFinger1));
+		TEST_ASSERT(!visible(EQ::invslot::slotFinger2));
+		TEST_ASSERT(!EQ::textures::IsValidMaterial(EQ::textures::materialCount));
+	}
+
 	using Clock = std::chrono::steady_clock;
 	Json::Value Changes(const Json::Value &frame) {
 		Json::Value changes;
@@ -419,6 +434,19 @@ private:
 			Spire::ValidLiveInventoryOp("remove_item") && Spire::ValidLiveInventoryOp("move_item") &&
 			Spire::ValidLiveInventoryOp("set_coin"));
 		TEST_ASSERT(!Spire::ValidLiveInventoryOp("summon"));
+		TEST_ASSERT(Spire::ValidInventoryCharges(-1, false, 1, -1));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(-1, true, 20, -1));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(-1, false, 1));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(-2, false, 1, -1));
+		TEST_ASSERT(Spire::ValidInventoryCharges(0, false, 1));
+		TEST_ASSERT(Spire::ValidInventoryCharges(20, true, 20));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(0, true, 20));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(21, true, 20));
+		TEST_ASSERT(Spire::ValidInventoryCharges(32766, false, 1));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(32767, false, 1));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(32768, false, 1));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(65535, false, 1));
+		TEST_ASSERT(!Spire::ValidInventoryCharges(65535, true, 65535));
 
 		TEST_ASSERT(Spire::CanEquipInSlot(13, 1u << 13));
 		TEST_ASSERT(!Spire::CanEquipInSlot(14, 1u << 13));

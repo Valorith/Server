@@ -30,6 +30,7 @@
 #include "common/skills.h"
 #include "common/spdat.h"
 
+#include <initializer_list>
 #include <list>
 #include <map>
 #include <memory>
@@ -95,6 +96,12 @@ public:
 		std::list<EQ::ItemInstance *>::const_iterator &end
 	);
 	bool SaveInventory(uint32 char_id, const EQ::ItemInstance *inst, int16 slot_id);
+	struct InventoryChange {
+		int16 slot_id;
+		const EQ::ItemInstance *before;
+		EQ::ItemInstance *after;
+	};
+	bool SaveInventoryChanges(uint32 char_id, std::initializer_list<InventoryChange> changes);
 	bool DeleteSharedBankSlot(uint32 char_id, int16 slot_id);
 	bool DeleteInventorySlot(uint32 char_id, int16 slot_id);
 	bool UpdateInventorySlot(uint32 char_id, const EQ::ItemInstance *inst, int16 slot_id);

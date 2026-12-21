@@ -247,12 +247,8 @@ bool SharedDatabase::SaveInventory(uint32 char_id, const EQ::ItemInstance* inst,
 	return UpdateInventorySlot(char_id, inst, slot_id);
 }
 
-bool SharedDatabase::UpdateInventorySlot(uint32 char_id, const EQ::ItemInstance* inst, int16 slot_id)
+static InventoryRepository::Inventory InventoryRecord(uint32 char_id, const EQ::ItemInstance *inst, int16 slot_id)
 {
-	if (!inst || !inst->GetItem()) {
-		return false;
-	}
-
 	std::vector<uint32> augment_ids = inst->GetAugmentIDs();
 
 	uint16 charges = inst->GetCharges() >= 0 ? inst->GetCharges() : std::numeric_limits<int16>::max();
@@ -276,6 +272,16 @@ bool SharedDatabase::UpdateInventorySlot(uint32 char_id, const EQ::ItemInstance*
 	e.ornament_idfile     = inst->GetOrnamentationIDFile();
 	e.ornament_hero_model = inst->GetOrnamentHeroModel();
 	e.item_unique_id      = inst->GetUniqueID();
+	return e;
+}
+
+bool SharedDatabase::UpdateInventorySlot(uint32 char_id, const EQ::ItemInstance* inst, int16 slot_id)
+{
+	if (!inst || !inst->GetItem()) {
+		return false;
+	}
+
+	auto e = InventoryRecord(char_id, inst, slot_id);
 	if (!EnsureItemUniqueId(e.item_unique_id)) {
 		return false;
 	}
@@ -299,6 +305,113 @@ bool SharedDatabase::UpdateInventorySlot(uint32 char_id, const EQ::ItemInstance*
 	}
 
 	return replaced;
+}
+
+// Commit the entire edit before publishing it to the inventory or the client.
+// Swaps have to vacate both old unique IDs before either can be inserted.
+bool SharedDatabase::SaveInventoryChanges(uint32 char_id, std::initializer_list<InventoryChange> changes)
+{
+	if (!char_id || changes.size() == 0) {
+		return false;
+	}
+	std::vector<InventoryChange> slots;
+	std::vector<std::string> ids;
+	for (const auto &change : changes) {
+		slots.push_back(change);
+		if (!EQ::InventoryProfile::SupportsContainers(change.slot_id)) {
+			continue;
+		}
+		for (uint8 i = EQ::invbag::SLOT_BEGIN; i <= EQ::invbag::SLOT_END; ++i) {
+			slots.push_back({
+				EQ::InventoryProfile::CalcSlotId(change.slot_id, i),
+				change.before && change.before->IsClassBag() ? change.before->GetItem(i) : nullptr,
+				change.after && change.after->IsClassBag() ? change.after->GetItem(i) : nullptr
+			});
+		}
+	}
+
+	std::vector<InventoryRepository::Inventory> rows;
+	for (const auto &[slot, before, after] : slots) {
+		if (slot < 0 || (after && !after->GetItem())) {
+			return false;
+		}
+		ids.push_back(std::to_string(slot));
+		if (after) {
+			auto row = InventoryRecord(char_id, after, slot);
+			if (slot >= EQ::invslot::EQUIPMENT_BEGIN && slot <= EQ::invslot::EQUIPMENT_END && after->GetItem()->Attuneable) {
+				row.instnodrop = 1;
+			}
+			if (!EnsureItemUniqueId(row.item_unique_id)) {
+				return false;
+			}
+			after->SetUniqueID(row.item_unique_id);
+			rows.push_back(std::move(row));
+		}
+	}
+
+	const bool saved = RunInTransaction([&]() {
+		const auto removed = QueryDatabase(fmt::format(
+			"DELETE FROM inventory WHERE character_id = {} AND slot_id IN ({})", char_id, Strings::Implode(",", ids)
+		));
+		if (!removed.Success() || (!rows.empty() && InventoryRepository::InsertMany(*this, rows) != static_cast<int>(rows.size()))) {
+			return false;
+		}
+		for (const auto &[slot, before, after] : slots) {
+			// Retire evolving items that actually left the inventory, never either side of a swap.
+			const auto old_id = before ? before->GetEvolveUniqueID() : 0;
+			if (old_id && std::none_of(slots.begin(), slots.end(), [&](const auto &entry) {
+				return entry.after && entry.after->GetEvolveUniqueID() == old_id;
+			})) {
+				auto retired = QueryDatabase(fmt::format(
+					"UPDATE character_evolving_items SET deleted_at = NOW() WHERE id = {} AND character_id = {}",
+					old_id, char_id
+				));
+				if (!retired.Success() || retired.RowsAffected() != 1) {
+					return false;
+				}
+			}
+			if (!after || !after->IsEvolving()) {
+				continue;
+			}
+			const bool equipped = slot >= EQ::invslot::EQUIPMENT_BEGIN && slot <= EQ::invslot::EQUIPMENT_END;
+			if (!after->GetEvolveUniqueID()) {
+				EvolvingItemsManager::Instance()->DoLootChecks(char_id, slot, *after);
+				if (!after->GetEvolveUniqueID()) {
+					return false;
+				}
+			} else if (after->GetEvolveEquipped() != equipped) {
+				auto moved = QueryDatabase(fmt::format(
+					"UPDATE character_evolving_items SET equipped = {} WHERE id = {} AND character_id = {}",
+					equipped ? 1 : 0, after->GetEvolveUniqueID(), char_id
+				));
+				if (!moved.Success() || moved.RowsAffected() != 1) {
+					return false;
+				}
+			}
+		}
+		return true;
+	});
+	if (!saved) {
+		return false;
+	}
+	// A move may still point into the client's inventory. Do not attune
+	// the original item or its augments if either side of the swap fails.
+	for (const auto &change : changes) {
+		auto *item = change.after;
+		if (!item || change.slot_id < EQ::invslot::EQUIPMENT_BEGIN || change.slot_id > EQ::invslot::EQUIPMENT_END) {
+			continue;
+		}
+		if (item->GetItem()->Attuneable) {
+			item->SetAttuned(true);
+		}
+		for (int i = EQ::invaug::SOCKET_BEGIN; i <= EQ::invaug::SOCKET_END; ++i) {
+			auto *augment = item->GetAugment(i);
+			if (augment && augment->GetItem() && augment->GetItem()->Attuneable) {
+				augment->SetAttuned(true);
+			}
+		}
+	}
+	return true;
 }
 
 bool SharedDatabase::UpdateSharedBankSlot(uint32 char_id, const EQ::ItemInstance* inst, int16 slot_id)

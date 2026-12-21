@@ -817,7 +817,7 @@ void Corpse::AddItem(
 
 	m_is_corpse_changed = true;
 
-	auto i = new LootItem;
+	auto i = new LootItem{};
 
 	i->item_id             = itemnum;
 	i->charges             = charges;
