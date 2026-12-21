@@ -31,6 +31,7 @@
 #include "common/repositories/account_repository.h"
 #include "common/repositories/books_repository.h"
 #include "common/repositories/character_corpses_repository.h"
+#include "common/repositories/character_evolving_items_repository.h"
 #include "common/repositories/character_inspect_messages_repository.h"
 #include "common/repositories/character_item_recast_repository.h"
 #include "common/repositories/criteria/content_filter_criteria.h"
@@ -331,6 +332,7 @@ bool SharedDatabase::SaveInventoryChanges(uint32 char_id, std::initializer_list<
 	}
 
 	std::vector<InventoryRepository::Inventory> rows;
+	std::vector<std::pair<EQ::ItemInstance *, uint64>> assigned_unique_ids;
 	for (const auto &[slot, before, after] : slots) {
 		if (slot < 0 || (after && !after->GetItem())) {
 			return false;
@@ -344,12 +346,22 @@ bool SharedDatabase::SaveInventoryChanges(uint32 char_id, std::initializer_list<
 			if (!EnsureItemUniqueId(row.item_unique_id)) {
 				return false;
 			}
-			after->SetUniqueID(row.item_unique_id);
+			assigned_unique_ids.emplace_back(after, row.item_unique_id);
 			rows.push_back(std::move(row));
 		}
 	}
 
+	struct PendingEvolving {
+		EQ::ItemInstance *item = nullptr;
+		CharacterEvolvingItemsRepository::CharacterEvolvingItems row{};
+		bool equipped = false;
+	};
+	std::vector<PendingEvolving> created_evolving;
+	std::vector<std::pair<EQ::ItemInstance *, bool>> updated_evolving_equipped;
+
 	const bool saved = RunInTransaction([&]() {
+		created_evolving.clear();
+		updated_evolving_equipped.clear();
 		const auto removed = QueryDatabase(fmt::format(
 			"DELETE FROM inventory WHERE character_id = {} AND slot_id IN ({})", char_id, Strings::Implode(",", ids)
 		));
@@ -375,10 +387,20 @@ bool SharedDatabase::SaveInventoryChanges(uint32 char_id, std::initializer_list<
 			}
 			const bool equipped = slot >= EQ::invslot::EQUIPMENT_BEGIN && slot <= EQ::invslot::EQUIPMENT_END;
 			if (!after->GetEvolveUniqueID()) {
-				EvolvingItemsManager::Instance()->DoLootChecks(char_id, slot, *after);
-				if (!after->GetEvolveUniqueID()) {
+				auto e = CharacterEvolvingItemsRepository::NewEntity();
+				e.character_id  = char_id;
+				e.item_id       = after->GetID();
+				e.equipped      = equipped ? 1 : 0;
+				e.final_item_id = EvolvingItemsManager::Instance()->GetFinalItemID(*after);
+				if (after->GetEvolveCurrentAmount() > 0) {
+					e.current_amount = after->GetEvolveCurrentAmount();
+				}
+				auto r = CharacterEvolvingItemsRepository::InsertOne(*this, e);
+				if (!r.id) {
 					return false;
 				}
+				e.id = r.id;
+				created_evolving.push_back({after, e, equipped});
 			} else if (after->GetEvolveEquipped() != equipped) {
 				auto moved = QueryDatabase(fmt::format(
 					"UPDATE character_evolving_items SET equipped = {} WHERE id = {} AND character_id = {}",
@@ -387,12 +409,29 @@ bool SharedDatabase::SaveInventoryChanges(uint32 char_id, std::initializer_list<
 				if (!moved.Success() || moved.RowsAffected() != 1) {
 					return false;
 				}
+				updated_evolving_equipped.emplace_back(after, equipped);
 			}
 		}
 		return true;
 	});
 	if (!saved) {
 		return false;
+	}
+	for (const auto &[item, unique_id] : assigned_unique_ids) {
+		item->SetUniqueID(unique_id);
+	}
+	for (const auto &ev : created_evolving) {
+		ev.item->SetEvolveEquipped(ev.equipped);
+		ev.item->SetEvolveUniqueID(ev.row.id);
+		ev.item->SetEvolveCharID(ev.row.character_id);
+		ev.item->SetEvolveItemID(ev.row.item_id);
+		ev.item->SetEvolveFinalItemID(ev.row.final_item_id);
+		if (ev.item->GetEvolveCurrentAmount() > 0) {
+			ev.item->CalculateEvolveProgression();
+		}
+	}
+	for (const auto &[item, equipped] : updated_evolving_equipped) {
+		item->SetEvolveEquipped(equipped);
 	}
 	// A move may still point into the client's inventory. Do not attune
 	// the original item or its augments if either side of the swap fails.

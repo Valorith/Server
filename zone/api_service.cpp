@@ -44,6 +44,7 @@
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 extern Zone *zone;
 extern WorldServer worldserver;
@@ -944,6 +945,9 @@ static Json::Value ApiLiveZoneControl(EQ::Net::WebsocketServerConnection *connec
 		IsLiveSocket(connection)) {
 		return Spire::WorkerStop().Read(connection->GetID(), params["zone"].asUInt(),
 			params["token"].asString(), Spire::StopRequest::Clock::now());
+	}
+	if (!IsLiveSocket(connection)) {
+		return Spire::ZoneControlResult("disabled");
 	}
 	if (!RuleB(Zone, EnableSpireLivePositions) || !RuleB(Zone, EnableSpireLiveActions)) {
 		return Spire::ZoneControlResult("disabled");
@@ -1861,10 +1865,11 @@ static Json::Value SerializePlayerInventory(Client *client, bool editable)
 {
 	Json::Value response(Json::objectValue);
 	const bool busy = IsClientInventoryBusy(client);
-	const bool staff = client->GetGM() || client->Admin() != 0;
+	const bool staff = client->GetGM() || client->Admin() > 0;
+	const bool restricted = staff || client->Admin() != 0;
 	response["status"] = "ok";
 	response["kind"] = static_cast<int>(Spire::Kind::Player);
-	response["editable"] = editable && !busy && !staff;
+	response["editable"] = editable && !busy && !restricted;
 	response["busy"] = busy;
 	response["staff"] = staff;
 	response["cursor_locked"] = LiveCursorLocked(client->GetInv());
@@ -2137,6 +2142,9 @@ static Json::Value ApiLiveLootEdit(EQ::Net::WebsocketServerConnection *connectio
 		}
 		const auto charges = static_cast<uint16>(count);
 		const bool equip = params["equip"].isBool() ? params["equip"].asBool() : false;
+		if (kind == Spire::Kind::NPCCorpse && equip) {
+			return result("invalid");
+		}
 		std::array<uint32, 6> augs{};
 		if (!ReadAugmentsParam(params["augments"], augs)) {
 			return result("invalid");
@@ -2192,12 +2200,23 @@ static Json::Value ApiLiveLootEdit(EQ::Net::WebsocketServerConnection *connectio
 		}
 		const auto charges = static_cast<uint16>(params["charges"].asInt());
 		const bool equip = params["equip"].isBool() ? params["equip"].asBool() : false;
+		if (kind == Spire::Kind::NPCCorpse && equip) {
+			return result("invalid");
+		}
+		const bool has_augments_param = !params["augments"].isNull();
 		std::array<uint32, 6> augs{};
-		if (!ReadAugmentsParam(params["augments"], augs)) {
+		if (has_augments_param && !ReadAugmentsParam(params["augments"], augs)) {
 			return result("invalid");
 		}
 		if (kind == Spire::Kind::NPC) {
 			auto *npc = target.mob->CastToNPC();
+			if (!has_augments_param) {
+				auto *li = FindLiveLootItem(npc->GetLootItems(), index, item_id);
+				if (!li) {
+					return result("stale");
+				}
+				augs = {li->aug_1, li->aug_2, li->aug_3, li->aug_4, li->aug_5, li->aug_6};
+			}
 			if (!npc->UpdateLootItemAt(index, item_id, charges, equip, augs)) {
 				return result(FindLiveLootItem(npc->GetLootItems(), index, item_id) ? "failed" : "stale");
 			}
@@ -2208,12 +2227,14 @@ static Json::Value ApiLiveLootEdit(EQ::Net::WebsocketServerConnection *connectio
 				return result("stale");
 			}
 			li->charges = charges;
-			li->aug_1 = augs[0];
-			li->aug_2 = augs[1];
-			li->aug_3 = augs[2];
-			li->aug_4 = augs[3];
-			li->aug_5 = augs[4];
-			li->aug_6 = augs[5];
+			if (has_augments_param) {
+				li->aug_1 = augs[0];
+				li->aug_2 = augs[1];
+				li->aug_3 = augs[2];
+				li->aug_4 = augs[3];
+				li->aug_5 = augs[4];
+				li->aug_6 = augs[5];
+			}
 		}
 		return SerializeLiveLoot(target, true);
 	}
@@ -2331,6 +2352,29 @@ static void RefreshLiveInventory(Client *client, std::initializer_list<int16> sl
 	}
 }
 
+static void SendLiveBagChildDeletePackets(Client *client, int16 slot_id, const EQ::ItemInstance *inst)
+{
+	if (!inst || !inst->IsClassBag() || !inst->GetItem()) {
+		return;
+	}
+	for (uint8 i = 0; i < inst->GetItem()->BagSlots && i <= EQ::invbag::SLOT_END; ++i) {
+		if (inst->GetItem(i)) {
+			SendLiveSlotDeletePacket(client, EQ::InventoryProfile::CalcSlotId(slot_id, i));
+		}
+	}
+}
+
+static bool ItemsShareLore(const EQ::ItemData *a, const EQ::ItemData *b)
+{
+	if (!a || !b || !a->LoreFlag || !b->LoreFlag) {
+		return false;
+	}
+	if (a->LoreGroup == -1 && b->ID == a->ID) {
+		return true;
+	}
+	return a->LoreGroup > 0 && b->LoreGroup == a->LoreGroup;
+}
+
 static bool HasLoreConflictExcludingSlot(Client *client, const EQ::ItemData *item, int16 excluded_slot)
 {
 	if (!item || !item->LoreFlag) {
@@ -2338,14 +2382,55 @@ static bool HasLoreConflictExcludingSlot(Client *client, const EQ::ItemData *ite
 	}
 	const EQ::ItemInstance *existing = client->GetInv().GetItem(excluded_slot);
 	if (existing && existing->GetItem()) {
-		if (item->LoreGroup == -1 && existing->GetID() == item->ID) {
+		if (ItemsShareLore(item, existing->GetItem())) {
 			return false;
 		}
-		if (item->LoreGroup > 0 && existing->GetItem()->LoreGroup == item->LoreGroup) {
-			return false;
+		for (int i = 0; i < 6; ++i) {
+			const auto *existing_aug = existing->GetAugment(i);
+			if (existing_aug && ItemsShareLore(item, existing_aug->GetItem())) {
+				return false;
+			}
 		}
 	}
 	return client->CheckLoreConflict(item);
+}
+
+static bool ValidateLiveItemAugments(
+	Client *client,
+	const EQ::ItemData *parent_item,
+	const std::array<uint32, 6> &augs,
+	int16 excluded_slot,
+	const char *&failure_status
+)
+{
+	std::vector<const EQ::ItemData *> lore_seen;
+	if (parent_item && parent_item->LoreFlag) {
+		lore_seen.push_back(parent_item);
+	}
+	for (int i = 0; i < 6; ++i) {
+		if (augs[i] == 0) {
+			continue;
+		}
+		if (!parent_item || !parent_item->IsClassCommon() || parent_item->AugType > 0 || parent_item->AugSlotType[i] == 0) {
+			failure_status = "invalid";
+			return false;
+		}
+		const auto *aug_data = database.GetItem(augs[i]);
+		if (!aug_data || !aug_data->IsClassCommon() || aug_data->AugType == 0) {
+			failure_status = "invalid";
+			return false;
+		}
+		if (aug_data->LoreFlag) {
+			if (std::any_of(lore_seen.begin(), lore_seen.end(), [&](const EQ::ItemData *seen) {
+				return ItemsShareLore(seen, aug_data);
+			}) || HasLoreConflictExcludingSlot(client, aug_data, excluded_slot)) {
+				failure_status = "lore_conflict";
+				return false;
+			}
+			lore_seen.push_back(aug_data);
+		}
+	}
+	return true;
 }
 
 static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *connection, Json::Value params)
@@ -2455,6 +2540,8 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 		if (!database.SaveInventoryChanges(client->CharacterID(), {{from_slot, src, dst}, {to_slot, dst, src}})) {
 			return result("failed");
 		}
+		SendLiveBagChildDeletePackets(client, from_slot, src);
+		SendLiveBagChildDeletePackets(client, to_slot, dst);
 		inv.PopItem(from_slot);
 		if (dst) {
 			inv.PopItem(to_slot);
@@ -2497,15 +2584,11 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 			return result("failed");
 		}
 		if (existing) {
-			if (op == "remove_item" && existing->IsClassBag()) {
-				for (uint8 i = 0; i < existing->GetItem()->BagSlots && i <= EQ::invbag::SLOT_END; ++i) {
-					if (existing->GetItem(i)) {
-						SendLiveSlotDeletePacket(client, EQ::InventoryProfile::CalcSlotId(slot_id, i));
-					}
-				}
+			if (op == "remove_item") {
+				SendLiveBagChildDeletePackets(client, slot_id, existing);
 			}
 			inv.DeleteItem(slot_id);
-			if (op != "update_item") {
+			if (op != "update_item" || slot_info.is_cursor) {
 				SendLiveSlotDeletePacket(client, slot_id);
 			}
 		}
@@ -2542,9 +2625,11 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 		if (!ReadAugmentsParam(params["augments"], augs)) {
 			return result("invalid");
 		}
-		const bool has_augs = std::any_of(augs.begin(), augs.end(), [](uint32 v) { return v != 0; });
-		if (has_augs && (!item_data->IsClassCommon() || item_data->AugType > 0)) {
-			return result("invalid");
+		if (!params["augments"].isNull()) {
+			const char *aug_error = "invalid";
+			if (!ValidateLiveItemAugments(client, item_data, augs, slot_id, aug_error)) {
+				return result(aug_error);
+			}
 		}
 		std::unique_ptr<EQ::ItemInstance> updated(existing->Clone());
 		updated->SetCharges(static_cast<int16>(params["charges"].asInt()));
@@ -2613,9 +2698,9 @@ static Json::Value ApiLiveInventoryEdit(EQ::Net::WebsocketServerConnection *conn
 		if (!ReadAugmentsParam(params["augments"], augs)) {
 			return result("invalid");
 		}
-		const bool has_augs = std::any_of(augs.begin(), augs.end(), [](uint32 v) { return v != 0; });
-		if (has_augs && (!item_data->IsClassCommon() || item_data->AugType > 0)) {
-			return result("invalid");
+		const char *aug_error = "invalid";
+		if (!ValidateLiveItemAugments(client, item_data, augs, slot_id, aug_error)) {
+			return result(aug_error);
 		}
 
 		std::unique_ptr<EQ::ItemInstance> inst(database.CreateItem(item_data, charges));

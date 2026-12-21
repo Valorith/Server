@@ -84,7 +84,7 @@ const char *StartBaseZone(ZoneList &zones, uint16_t id, LocalPort local_port, st
 		return "locked";
 	}
 	if (auto *existing = zones.FindByZoneID(id)) {
-		if (!existing->IsConnected() || !local_port(existing)) {
+		if (!existing->IsConnected() || !local_port(existing) || existing->IsSpireStopping()) {
 			return "unavailable";
 		}
 		return existing->IsBootingUp() ? "starting" : "running";

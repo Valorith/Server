@@ -94,7 +94,7 @@ static bool LoadWorkerRules(const std::string &ruleset)
 	rules->ResetRules(true);
 	// LoadRules can change the active ID and apply defaults before failing.
 	// Require a clean startup load before the next boot can trust that ID.
-	restore_worker_rules = !rules->LoadRules(&database, ruleset, false);
+	restore_worker_rules = !rules->LoadRules(&database, ruleset, true);
 	if (restore_worker_rules) {
 		LogError("Failed to load worker ruleset [{}]", ruleset);
 		return false;

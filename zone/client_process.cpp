@@ -1173,7 +1173,7 @@ bool Client::OPRezzAnswer(uint32 Action, uint32 SpellID, uint16 ZoneID, uint16 I
 			IsEffectInSpell(PendingRezzSpellID, SpellEffect::SummonToCorpse)
 		);
 		complete_corpse = claim.status == ResurrectionXP::Status::Claimed;
-		if (PendingRezzLootID && complete_corpse) {
+		if (PendingRezzLootID && claim.status != ResurrectionXP::Status::Error) {
 			FinishPendingRezzLoot();
 		}
 		if (claim.status == ResurrectionXP::Status::Error) {

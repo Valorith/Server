@@ -533,7 +533,9 @@ bool NPC::ApplyLootDrop(
 	}
 
 	if (wear_change && outapp) {
-		entity_list.QueueClients(this, outapp);
+		if (equipment_slot != UINT8_MAX) {
+			entity_list.QueueClients(this, outapp);
+		}
 		safe_delete(outapp);
 	}
 

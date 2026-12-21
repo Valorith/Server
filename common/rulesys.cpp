@@ -27,6 +27,7 @@
 #include "fmt/format.h"
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 const char *RuleManager::s_categoryNames[_CatCount + 1] = {
 	#define RULE_CATEGORY(category_name) \
@@ -262,68 +263,73 @@ bool RuleManager::LoadRules(Database *db, const std::string &rule_set_name, bool
 		return false;
 	}
 
-	m_activeRuleset = rule_set_id;
-	m_activeName = rule_set_name;
+	auto fetch_rules = [&](int id, std::vector<std::pair<std::string, std::string>> &out) {
+		auto results = db->QueryDatabase(
+			fmt::format(
+				"SELECT rule_name, rule_value FROM {} WHERE ruleset_id = {}",
+				RuleValuesRepository::TableName(),
+				id
+			)
+		);
+		if (!results.Success()) {
+			return false;
+		}
+		out.reserve(results.RowCount());
+		for (auto row = results.begin(); row != results.end(); ++row) {
+			out.emplace_back(row[0] ? row[0] : "", row[1] ? row[1] : "");
+		}
+		return true;
+	};
 
 	/* Load default ruleset values first if we're loading something other than default */
-
 	const std::string default_ruleset_name = "default";
 	bool is_default = rule_set_name == default_ruleset_name;
+	std::vector<std::pair<std::string, std::string>> default_rules;
+	int default_rule_set_id = -1;
 
 	if (!is_default) {
-		const auto default_rule_set_id = RuleSetsRepository::GetRuleSetID(*db, default_ruleset_name);
-
+		default_rule_set_id = RuleSetsRepository::GetRuleSetID(*db, default_ruleset_name);
 		if (default_rule_set_id < 0) {
 			LogRulesDetail(
 				"Failed to load default Rule Set {} for load operation.",
 				default_ruleset_name
 			);
-
 			return false;
 		}
+		if (!fetch_rules(default_rule_set_id, default_rules)) {
+			LogRulesDetail("Failed to query default Rule Set {} ({}).", default_ruleset_name, default_rule_set_id);
+			return false;
+		}
+	}
 
+	std::vector<std::pair<std::string, std::string>> target_rules;
+	if (!fetch_rules(rule_set_id, target_rules)) {
+		LogRulesDetail("Failed to query Rule Set {} ({}).", rule_set_name, rule_set_id);
+		return false;
+	}
+
+	m_activeRuleset = rule_set_id;
+	m_activeName = rule_set_name;
+
+	if (!is_default) {
 		LogRulesDetail("Loading Rule Set {} ({}).", default_ruleset_name, default_rule_set_id);
-
-		const auto& l = RuleValuesRepository::GetWhere(
-			*db,
-			fmt::format(
-				"ruleset_id = {}",
-				default_rule_set_id
-			)
-		);
-		if (l.empty()) {
-			return false;
-		}
-
-		for (const auto& e : l) {
-			if (!SetRule(e.rule_name, e.rule_value, nullptr, false, reload)) {
-				LogRulesDetail("Unable to interpret rule record for '{}'.", e.rule_name);
+		for (const auto &[rule_name, rule_value] : default_rules) {
+			if (!SetRule(rule_name, rule_value, nullptr, false, reload)) {
+				LogRulesDetail("Unable to interpret rule record for '{}'.", rule_name);
 			}
 		}
 	}
 
 	LogRulesDetail("Loading Rule Set {} ({}).", rule_set_name, rule_set_id);
-
-	const auto& l = RuleValuesRepository::GetWhere(
-		*db,
-		fmt::format(
-			"ruleset_id = {}",
-			rule_set_id
-		)
-	);
-	if (l.empty()) {
-		return false;
-	}
-
-	for (const auto& e : l) {
-		if (!SetRule(e.rule_name, e.rule_value, nullptr, false, reload)) {
-			LogRulesDetail("Unable to interpret Rule record for Rule '{}'.", e.rule_name);
+	for (const auto &[rule_name, rule_value] : target_rules) {
+		if (!SetRule(rule_name, rule_value, nullptr, false, reload)) {
+			LogRulesDetail("Unable to interpret Rule record for Rule '{}'.", rule_name);
 		}
 	}
 
 	LogInfo(
 		"Loaded [{}] rules(s) in rule_set [{}] id [{}]",
-		Strings::Commify(std::to_string(l.size())),
+		Strings::Commify(std::to_string(target_rules.size())),
 		rule_set_name,
 		rule_set_id
 	);

@@ -56,12 +56,16 @@ struct StopRequest {
 	std::string socket, boot, id;
 	Clock::time_point until;
 	const char *result = nullptr;
+	Clock::time_point keep_until{};
 
 	bool Waiting(Clock::time_point now) const { return !result && now < until; }
 
 	Json::Value Read(std::string_view client, uint32_t zone, std::string_view request, Clock::time_point now) const
 	{
-		if (id.empty() || socket != client || zone_id != zone || id != request || now > until + std::chrono::seconds(6)) {
+		const auto expiry = result && keep_until != Clock::time_point{}
+			? keep_until
+			: until + std::chrono::seconds(6);
+		if (id.empty() || socket != client || zone_id != zone || id != request || now > expiry) {
 			return ZoneControlResult("unknown");
 		}
 		if (!Waiting(now)) {
@@ -73,7 +77,7 @@ struct StopRequest {
 	}
 
 	template<class Target>
-	void Finish(Target *target, const char *denied, Clock::time_point now)
+	void Finish(Target *target, const char *denied, Clock::time_point now, Clock::time_point finished = Clock::time_point{})
 	{
 		if (!Waiting(now)) {
 			return;
@@ -88,6 +92,8 @@ struct StopRequest {
 			// Success destroys target. Never read it again.
 			result = target->StopForSpire(boot) ? "stopped" : "unavailable";
 		}
+		const auto done = finished != Clock::time_point{} ? finished : std::max(now, Clock::now());
+		keep_until = done + std::chrono::seconds(6);
 	}
 };
 

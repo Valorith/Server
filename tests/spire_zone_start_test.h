@@ -28,11 +28,12 @@ public:
 private:
 	struct Worker {
 		uint16_t zone = 0, instance = 0;
-		bool connected = true, ready = true, booting = false, fixed = false, control = true;
+		bool connected = true, ready = true, booting = false, fixed = false, control = true, stopping = false;
 		int port = 7001, players = 0, starts = 0;
 
 		bool IsConnected() const { return connected; }
 		bool SupportsSpireControl() const { return control; }
+		bool IsSpireStopping() const { return stopping; }
 		const char *GetCompileTime() const { return ready ? "12:00" : ""; }
 		uint16_t GetZoneID() const { return zone; }
 		uint16_t GetInstanceID() const { return instance; }
@@ -102,6 +103,10 @@ private:
 		connecting.zone = 54;
 		connecting.port = 0;
 		TEST_ASSERT(pool.Start() == "unavailable");
+		connecting.port = 7001;
+		connecting.stopping = true;
+		TEST_ASSERT(pool.Start() == "unavailable");
+		connecting.stopping = false;
 		for (auto &worker : pool.workers) {
 			TEST_ASSERT(worker->starts == 0);
 		}
@@ -404,6 +409,12 @@ private:
 		request.Finish(&zone, nullptr, now);
 		TEST_ASSERT(zone.stopped && request.Read("owner", 54, "op", now)["status"] == "stopped");
 		TEST_ASSERT(request.Read("owner", 54, "op", now + 10s)["status"] == "unknown");
+		// A slow SaveZoneState() must still leave 6 seconds to read back the result.
+		zone.stopped = false;
+		request = start;
+		request.Finish(&zone, nullptr, now + 1s, now + 12s);
+		TEST_ASSERT(zone.stopped && request.Read("owner", 54, "op", now + 13s)["status"] == "stopped");
+		TEST_ASSERT(request.Read("owner", 54, "op", now + 19s)["status"] == "unknown");
 	}
 
 	void TracksTransfersUntilAuthOrTimeout()

@@ -3674,31 +3674,38 @@ int ZoneDatabase::SummonAllCharacterCorpses(Client &owner, const glm::vec4 &posi
 	// Move only location fields. REPLACE could reopen an XP claim or recreate a deleted row.
 	// Keep the rows locked until we have a complete destination snapshot. A failed
 	// read must leave the original lootable copies and their database rows together.
-	if (!TransactionBegin().Success()) {
-		return -1;
-	}
-	const auto moved = QueryDatabase(fmt::format(
-		"UPDATE `character_corpses` SET `zone_id` = {}, `instance_id` = {}, "
-		"`x` = {}, `y` = {}, `z` = {}, `heading` = {}, `is_buried` = 0, `was_at_graveyard` = 0 WHERE `charid` = {}",
-		zone_id, instance_id, position.x, position.y, position.z, position.w, character_id
-	), false);
-	if (!moved.Success()) {
-		TransactionRollback();
-		return -1;
-	}
-	if (!moved.RowsAffected()) {
-		TransactionRollback();
-		return 0;
-	}
-
-	const auto corpses = CharacterCorpsesRepository::GetWhere(*this, fmt::format(
-		"`charid` = {} AND `zone_id` = {} AND `instance_id` = {} AND `is_buried` = 0 FOR UPDATE",
-		character_id, zone_id, instance_id
-	));
-	if (corpses.size() != moved.RowsAffected() || !QueryDatabase(std::string("COMMIT"), false).Success()) {
-		TransactionRollback();
+	std::vector<CharacterCorpsesRepository::CharacterCorpses> corpses;
+	uint32 moved_rows = 0;
+	bool no_rows = false;
+	const bool committed = RunInTransaction([&]() {
+		corpses.clear();
+		moved_rows = 0;
+		no_rows = false;
+		const auto moved = QueryDatabase(fmt::format(
+			"UPDATE `character_corpses` SET `zone_id` = {}, `instance_id` = {}, "
+			"`x` = {}, `y` = {}, `z` = {}, `heading` = {}, `is_buried` = 0, `was_at_graveyard` = 0 WHERE `charid` = {}",
+			zone_id, instance_id, position.x, position.y, position.z, position.w, character_id
+		), false);
+		if (!moved.Success()) {
+			return false;
+		}
+		moved_rows = moved.RowsAffected();
+		if (!moved_rows) {
+			no_rows = true;
+			return true;
+		}
+		corpses = CharacterCorpsesRepository::GetWhere(*this, fmt::format(
+			"`charid` = {} AND `zone_id` = {} AND `instance_id` = {} AND `is_buried` = 0 FOR UPDATE",
+			character_id, zone_id, instance_id
+		));
+		return corpses.size() == moved_rows;
+	});
+	if (!committed) {
 		LogError("Unable to confirm the corpse move for character [{}]", character_id);
 		return -1;
+	}
+	if (no_rows) {
+		return 0;
 	}
 	for (const auto &[id, corpse] : entity_list.GetCorpseList()) {
 		if (corpse->GetCharID() == character_id) {
